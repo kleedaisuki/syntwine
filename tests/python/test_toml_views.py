@@ -203,13 +203,13 @@ class TableViewTests(WorkspaceTest):
         output = Document(separator="\0").append(
             original, changed, changed.root().table("fallback"), original
         )
-        for port in (80, 8080):
-            path.write_text(
-                f"fallback = {{ port = {port} }}\n[service]\nport = {port} # chosen\n",
-                encoding="utf-8",
+        for port, ending in ((80, "\n"), (8080, "\r\n")):
+            source = (
+                f"fallback = {{ port = {port} }}\n[service]\nport = {port} # chosen\n"
             )
+            path.write_bytes(source.replace("\n", ending).encode())
             parts = output.generate().text.split("\0")
-            self.assertEqual(parts[0], f"port = {port} # chosen\n")
-            self.assertEqual(parts[1], "port = 1234 # chosen\n")
+            self.assertEqual(parts[0], f"port = {port} # chosen{ending}")
+            self.assertEqual(parts[1], f"port = 1234 # chosen{ending}")
             self.assertEqual(tomllib.loads(parts[2]), {"port": port})
             self.assertEqual(parts[3], parts[0])

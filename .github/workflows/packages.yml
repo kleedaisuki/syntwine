@@ -52,7 +52,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-2025, macos-15]
+        os: [ubuntu-latest, windows-2025, macos-26]
     env:
       CIBW_CONFIG_SETTINGS: cmake.define.SYNTWINE_NATIVE_TESTS=ON
       CIBW_ENVIRONMENT: CMAKE_BUILD_PARALLEL_LEVEL=6
