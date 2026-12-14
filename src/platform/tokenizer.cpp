@@ -177,8 +177,8 @@ public:
         const auto* header = mapped_.data;
         if (mapped_.size < header_size || std::string_view(header, 8) != "SVOCAB02")
             throw std::runtime_error("unsupported tokenizer vocabulary header");
-        const auto small = load_little<std::uint32_t>(header + 8);
-        const auto large = load_little<std::uint32_t>(header + 12);
+        const auto short_slots = load_little<std::uint32_t>(header + 8);
+        const auto long_slots = load_little<std::uint32_t>(header + 12);
         max_length_ = load_little<std::uint32_t>(header + 16);
         payload_size_ = load_little<std::uint32_t>(header + 20);
         short_hops_ = load_little<std::uint32_t>(header + 24);
@@ -189,20 +189,20 @@ public:
         const auto expected = header_size
                               + direct_size
                               + scalar_size
-                              + small / 2
-                              + small * 12ULL
-                              + large * 8ULL
+                              + short_slots / 2
+                              + short_slots * 12ULL
+                              + long_slots * 8ULL
                               + payload_size_;
         const auto capacity = [](std::uint32_t n) { return n >= 2 && std::has_single_bit(n); };
-        if (!capacity(small)
-            || !capacity(large)
+        if (!capacity(short_slots)
+            || !capacity(long_slots)
             || !capacity(scalar_slots)
             || !capacity(buckets)
             || mapped_.size != expected
             || max_length_ == 0
             || max_length_ > 255
-            || short_hops_ >= small
-            || long_hops_ >= large)
+            || short_hops_ >= short_slots
+            || long_hops_ >= long_slots)
             throw std::runtime_error("invalid tokenizer vocabulary dimensions");
 
         pairs_ = header + header_size;
@@ -211,17 +211,17 @@ public:
         salts_ = pairs_ + direct_size;
         scalars_ = salts_ + buckets * 2ULL;
         presence_ = scalars_ + scalar_slots * 8ULL;
-        keys_ = presence_ + small / 2;
+        keys_ = presence_ + short_slots / 2;
         bucket_shift_ = 32 - std::countr_zero(buckets);
         scalar_shift_ = 32 - std::countr_zero(scalar_slots);
-        presence_mask_ = small * 4 - 1;
-        ranks_ = keys_ + small * 8ULL;
-        descriptors_ = ranks_ + small * 4ULL;
-        payload_ = descriptors_ + large * 8ULL;
-        small_mask_ = small - 1;
-        large_mask_ = large - 1;
-        small_shift_ = 64 - std::countr_zero(small);
-        large_shift_ = 64 - std::countr_zero(large);
+        presence_mask_ = short_slots * 4 - 1;
+        ranks_ = keys_ + short_slots * 8ULL;
+        descriptors_ = ranks_ + short_slots * 4ULL;
+        payload_ = descriptors_ + long_slots * 8ULL;
+        small_mask_ = short_slots - 1;
+        large_mask_ = long_slots - 1;
+        small_shift_ = 64 - std::countr_zero(short_slots);
+        large_shift_ = 64 - std::countr_zero(long_slots);
     }
 
     Rank

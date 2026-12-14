@@ -103,7 +103,7 @@ scalar(const char* p) {
 
 template <class V>
 std::size_t
-small(std::string_view s, const V& v) {
+merge_few(std::string_view s, const V& v) {
     const auto n = s.size();
     if (n == 3)
         return 2 + (v.pair(s.data()) == unranked && v.pair(s.data() + 1) == unranked);
@@ -336,7 +336,7 @@ template <class V>
 std::size_t
 short_piece(std::string_view s, const V& v) {
     if (s.size() <= 4)
-        return small(s, v);
+        return merge_few(s, v);
     const auto start = static_cast<unsigned char>(s.front()) < 128;
     const auto lead = static_cast<unsigned char>(s[start]);
     if ((lead & 0xf0) == 0xe0 && (s.size() - start) % 3 == 0)
