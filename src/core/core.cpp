@@ -6,6 +6,7 @@
 #include "syntwine/detail/core/core.hpp"
 
 #include "syntwine/detail/core/budget.hpp"
+#include "syntwine/detail/core/drain.hpp"
 #include "syntwine/detail/core/evaluation_stop.hpp"
 #include "syntwine/detail/telemetry/telemetry.hpp"
 
@@ -14,6 +15,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
+#include <charconv>
 #include <limits>
 
 #if defined(_WIN32)
@@ -61,24 +64,6 @@ kind_name_for_error(ErrorCode code) {
 }
 
 namespace {
-
-void
-delete_node(const Node* node) noexcept {
-    // Releasing the last root of an arbitrarily deep graph must not recurse through its edges.
-    static thread_local const Node* pending = nullptr;
-    static thread_local bool draining = false;
-    node->next_free = pending;
-    pending = node;
-    if (draining)
-        return;
-    draining = true;
-    while (pending) {
-        auto* item = pending;
-        pending = item->next_free;
-        delete item;
-    }
-    draining = false;
-}
 
 struct StackRange {
     std::uintptr_t low = 0, high = 0;
@@ -182,8 +167,12 @@ evaluation_depth_limit(std::size_t configured) noexcept {
 }
 
 struct RecursionGuard {
-    explicit RecursionGuard(const char* where) {
-        const auto has_room = stack_headroom();
+    explicit RecursionGuard(const char* where, bool nested = true) {
+        // CPython checks its soft stack limit on every entry. Only recursive
+        // graph walks and callbacks need our extra C++ unwinding reserve;
+        // querying the main thread's stack can otherwise read /proc/self/maps
+        // on the first visit to a file or scalar.
+        const auto has_room = !nested || stack_headroom();
         if (has_room && !Py_EnterRecursiveCall(where))
             return;
         Error error(ErrorCode::limit, "native stack limit exceeded");
@@ -216,8 +205,11 @@ make_node(
 ) {
     static std::atomic<std::uint64_t> next_id{1};
     auto id = next_id.fetch_add(1, std::memory_order_relaxed);
-    if (source_id.empty())
-        source_id = "node:" + std::to_string(id);
+    if (source_id.empty()) {
+        char label[5 + std::numeric_limits<std::uint64_t>::digits10 + 1] = "node:";
+        auto* end = std::to_chars(label + 5, label + sizeof(label), id).ptr;
+        source_id.assign(label, end);
+    }
     if (span.empty()
         && (name.starts_with("literal.")
             || name.starts_with("text.")
@@ -238,7 +230,7 @@ make_node(
             std::move(source_id),
             std::move(span)
         },
-        delete_node
+        Drain{}
     );
 }
 
@@ -332,6 +324,31 @@ snapshot(py::handle operand) {
     return copy_tree(operand, leaf, active);
 }
 
+Arguments
+Arguments::capture(const py::tuple& args, const py::dict& kwargs, std::vector<NodePtr>& deps) {
+    std::unordered_set<PyObject*> active;
+    auto record = [&](py::handle item) {
+        if (py::isinstance<Source>(item))
+            deps.push_back(item.cast<const Source&>().node);
+        return py::reinterpret_borrow<py::object>(item);
+    };
+    return {
+        args.empty() ? args : py::reinterpret_borrow<py::tuple>(copy_tree(args, record, active)),
+        kwargs.empty() ? kwargs
+                       : py::reinterpret_borrow<py::dict>(copy_tree(kwargs, record, active))
+    };
+}
+
+Arguments
+Arguments::resolve(Session& session) const {
+    auto resolve = [&]<class Pack>(const Pack& pack) {
+        if (pack.empty())
+            return pack;
+        return py::reinterpret_borrow<Pack>(to_python(session.resolve(pack)));
+    };
+    return {resolve(positional), resolve(keywords)};
+}
+
 void
 register_format(Kind kind, ParseFunction parse_fn, FromPythonFunction convert_fn) {
     auto& item = format(kind);
@@ -345,35 +362,39 @@ register_wrapper(Kind kind, Wrapper wrap) {
 }
 
 Value
-parse(Kind kind, std::string_view data) {
+parse(Kind kind, const Bytes& data) {
     if (kind == Kind::literal || kind == Kind::document)
-        return Bytes(std::string(data));
+        return data;
     if (kind == Kind::text) {
-        if (!utf8_characters(data))
+        if (!data.characters())
             throw Error(ErrorCode::decode, "invalid UTF-8");
-        return Utf8(std::string(data));
+        return Utf8(data);
     }
     if (const auto& fn = format(kind).parse)
         return fn(data);
     throw Error(ErrorCode::type, "no parser registered for " + std::string(kind_name(kind)));
 }
 
+std::string_view
+python_utf8(py::handle text) {
+    Py_ssize_t length{};
+    const char* data = PyUnicode_AsUTF8AndSize(text.ptr(), &length);
+    if (!data) {
+        py::error_already_set cause;
+        Error error(ErrorCode::encoding, "text is not valid UTF-8");
+        error.cause = cause.value();
+        throw error;
+    }
+    return {data, static_cast<std::size_t>(length)};
+}
+
 Value
 from_python(py::handle object, Kind kind) {
     if (PyBytes_Check(object.ptr())
         && (kind == Kind::any || kind == Kind::literal || kind == Kind::document))
-        return Bytes(py::cast<std::string>(object));
-    if (PyUnicode_Check(object.ptr()) && (kind == Kind::any || kind == Kind::text)) {
-        Py_ssize_t length{};
-        const char* data = PyUnicode_AsUTF8AndSize(object.ptr(), &length);
-        if (!data) {
-            py::error_already_set cause;
-            Error error(ErrorCode::encoding, "text is not valid UTF-8");
-            error.cause = cause.value();
-            throw error;
-        }
-        return Utf8(std::string(data, static_cast<std::size_t>(length)));
-    }
+        return Bytes::from_python_bytes(py::reinterpret_borrow<py::bytes>(object));
+    if (PyUnicode_Check(object.ptr()) && (kind == Kind::any || kind == Kind::text))
+        return Utf8::from_python_text(object);
     if (kind == Kind::any) {
         if (object.is_none())
             return std::monostate{};
@@ -392,9 +413,9 @@ to_python(const Value& value) {
             if constexpr (std::is_same_v<T, std::monostate>)
                 return py::none();
             else if constexpr (std::is_same_v<T, Bytes>)
-                return py::bytes(item.data());
+                return item.to_bytes();
             else if constexpr (std::is_same_v<T, Utf8>)
-                return py::str(item.data());
+                return py::str(item.view());
             else if constexpr (std::is_same_v<T, std::shared_ptr<const FormatValue>>)
                 return item->to_python();
             else
@@ -407,9 +428,9 @@ to_python(const Value& value) {
 std::string
 serialize(const Value& value) {
     if (const auto* bin = std::get_if<Bytes>(&value))
-        return bin->data();
+        return std::string(bin->view());
     if (const auto* text = std::get_if<Utf8>(&value))
-        return text->data();
+        return std::string(text->view());
     if (const auto* fmt = std::get_if<std::shared_ptr<const FormatValue>>(&value))
         return (*fmt)->serialize();
     try {
@@ -422,10 +443,23 @@ serialize(const Value& value) {
 std::optional<std::size_t>
 size_bytes(const Value& value) {
     if (const auto* bin = std::get_if<Bytes>(&value))
-        return bin->data().size();
+        return bin->size();
     if (const auto* text = std::get_if<Utf8>(&value))
-        return text->data().size();
+        return text->size();
     return std::nullopt;
+}
+
+Bytes
+Session::serialize_bytes(const Value& value) const {
+    if (const auto* bytes = std::get_if<Bytes>(&value))
+        return *bytes;
+    if (const auto* text = std::get_if<Utf8>(&value))
+        return Bytes(*text);
+    // A user tokenizer can observe each distinct serialization boundary.
+    const auto* format = std::get_if<std::shared_ptr<const FormatValue>>(&value);
+    if (format && !custom_tokenizer())
+        return (*format)->serialize_bytes();
+    return Bytes(serialize(value));
 }
 
 py::object
@@ -459,7 +493,20 @@ Session::Session(
     : options_(options),
       context_(std::move(context)),
       tokenizer_(std::move(tokenizer)),
-      trace_(trace) {}
+      trace_(trace) {
+    records_.reserve(8);
+    stack_.reserve(3);
+}
+
+const py::object&
+Session::context() {
+    if (context_.is_none()) {
+        context_ = py::reinterpret_steal<py::object>(PyDictProxy_New(py::dict().ptr()));
+        if (!context_)
+            throw py::error_already_set();
+    }
+    return context_;
+}
 
 void
 Session::record_source(std::string_view source_id) {
@@ -493,28 +540,84 @@ Session::trace_dependency(const NodePtr& dependency) {
     if (stack_.empty() || !trace_->records_dependencies())
         return;
     auto& parent = stack_.back();
-    const auto& declared = parent.node->dependencies;
-    bool discovered;
-    if (!parent.node->metadata && declared.size() <= 32) {
-        discovered = std::ranges::none_of(declared, [&dependency](const NodePtr& node) {
-            return node->id == dependency->id;
-        });
-    } else {
+    const auto* edges = &parent.node->dependencies;
+    if (parent.node->metadata || edges->size() > 32) {
         if (!parent.declared) {
-            parent.declared = std::make_unique<std::unordered_set<std::uint64_t>>();
-            std::vector<NodePtr> lazy;
+            parent.declared = std::make_unique<std::vector<NodePtr>>(*edges);
             if (parent.node->metadata)
-                parent.node->metadata->append_declared_dependencies(lazy);
-            parent.declared->reserve(declared.size() + lazy.size());
-            for (const auto& node : declared)
-                parent.declared->insert(node->id);
-            for (const auto& node : lazy)
-                parent.declared->insert(node->id);
+                parent.node->metadata->append_declared_dependencies(*parent.declared);
+            if (parent.declared->size() > 32
+                && !std::ranges::is_sorted(*parent.declared, {}, &Node::id))
+                std::ranges::sort(*parent.declared, {}, &Node::id);
         }
-        discovered = !parent.declared->contains(dependency->id);
+        edges = parent.declared.get();
     }
+    const bool discovered =
+        edges->size() <= 32 ? std::ranges::find(*edges, dependency) == edges->end()
+                            : !std::ranges::binary_search(*edges, dependency->id, {}, &Node::id);
     parent.discovered += discovered;
     trace_->dependency(parent.node->id, dependency->id, discovered);
+}
+
+// Each full page stays put while a callback discovers new nodes. The
+// index can grow without relocating native values or invalidating frames.
+std::size_t
+Session::slot(std::uint64_t id) const noexcept {
+    auto i = static_cast<std::size_t>((id * 0x9e3779b97f4a7c15ULL) >> shift_);
+    while (slots_[i] && slots_[i]->id != id)
+        i = (i + 1) & (slots_.size() - 1);
+    return i;
+}
+
+std::size_t
+Session::page_limit() const noexcept {
+    // Leave room beyond half occupancy for roots and separators when the
+    // number of parts is a power of two.
+    return slots_.size() * 5 / 8;
+}
+
+void
+Session::grow() {
+    const auto count =
+        std::max({std::bit_ceil(std::size_t{hint_}), slots_.size(), std::size_t{16}});
+    pages_.push_back(std::move(records_));
+    slots_.assign(count * 2, nullptr);
+    records_.reserve(page_limit() - size_);
+    shift_ = 64 - std::countr_zero(slots_.size());
+    for (auto& page : pages_)
+        for (auto& record : page)
+            slots_[slot(record.id)] = &record;
+}
+
+void
+Session::expect(std::size_t parts) {
+    // Fan-out often means a part, a transform and a dynamic dependency.
+    // Defer this bounded reservation until the first eight distinct IDs:
+    // a large list may be just one expression repeated thousands of times.
+    if (stack_.size() == 1)
+        hint_ =
+            static_cast<unsigned>(std::min({parts * 3 + 2, options_.max_nodes, std::size_t{4096}}));
+}
+
+Session::Record&
+Session::locate(std::uint64_t id) {
+    if (slots_.empty()) {
+        for (auto& record : records_)
+            if (record.id == id)
+                return record;
+        if (size_ < 8) {
+            ++size_;
+            return records_.emplace_back(id);
+        }
+    }
+    if (size_ >= page_limit())
+        grow();
+    auto& found = slots_[slot(id)];
+    if (!found) {
+        found = &records_.emplace_back(id);
+        ++size_;
+    }
+    return *found;
 }
 
 Value
@@ -523,8 +626,8 @@ Session::eval(const NodePtr& node) {
         root_ = node.get();
     if (trace_)
         trace_dependency(node);
-    auto [pos, inserted] = records_.try_emplace(node->id);
-    auto& record = pos->second;
+    const auto previous = size_;
+    auto& record = locate(node->id);
     if (record.state == State::visiting) {
         std::string message = "dependency cycle";
         for (const auto& frame : stack_)
@@ -556,13 +659,13 @@ Session::eval(const NodePtr& node) {
         annotate(error, node);
         throw EvaluationStop{std::move(error)};
     }
-    if (inserted && records_.size() > options_.max_nodes) {
+    if (previous != size_ && size_ > options_.max_nodes) {
         Error error(ErrorCode::limit, "evaluation node limit exceeded");
         annotate(error, node);
         throw EvaluationStop{std::move(error)};
     }
     try {
-        RecursionGuard guard(" while evaluating the Syntwine graph");
+        RecursionGuard guard(" while evaluating the Syntwine graph", stack_.size() >= 3);
         return evaluate(node, record);
     } catch (Error& error) {
         annotate(error, node);
@@ -603,10 +706,9 @@ Session::evaluate(const NodePtr& node, Record& record) {
     }};
     Span span(trace_, "node.evaluate", Level::operations, node->id, node->source_id, node->name);
     try {
-        Value result;
-        if (node->span.empty()) {
-            result = node->compute(*this);
-        } else {
+        auto evaluate = [&] {
+            if (!trace_ || node->span.empty())
+                return node->compute(*this);
             Span detail(
                 trace_,
                 node->span,
@@ -616,14 +718,15 @@ Session::evaluate(const NodePtr& node, Record& record) {
                 node->name
             );
             try {
-                result = node->compute(*this);
-                if (trace_)
-                    detail.output_bytes(size_bytes(result));
+                auto result = node->compute(*this);
+                detail.output_bytes(size_bytes(result));
+                return result;
             } catch (const Error& error) {
                 detail.fail(kind_name_for_error(error.code));
                 throw;
             }
-        }
+        };
+        auto result = evaluate();
         if (trace_) {
             span.output_bytes(size_bytes(result));
             if (stack_.back().discovered)
@@ -669,25 +772,24 @@ Session::resolve(py::handle input) {
     return copy_tree(input, leaf, active);
 }
 
+template <class Invoke>
 py::object
-Session::call(
-    py::handle fn,
-    const py::tuple& args,
-    const py::dict& kwargs,
-    std::string_view operation
-) {
+Session::call_python(std::string_view operation, Invoke invoke) {
     const auto* node = active() ? active() : root_;
     Span span(
         trace_,
         "custom.python",
         Level::operations,
         node ? node->id : 0,
-        node ? node->source_id : "",
+        node ? std::string_view(node->source_id) : std::string_view{},
         operation.empty() && node ? node->name : operation
     );
     try {
         RecursionGuard guard(" while calling a Syntwine Python operation");
-        return fn(*args, **kwargs);
+        auto* result = invoke();
+        if (!result)
+            throw py::error_already_set();
+        return py::reinterpret_steal<py::object>(result);
     } catch (Error& error) {
         span.fail(kind_name_for_error(error.code));
         annotate(error);
@@ -701,22 +803,28 @@ Session::call(
     }
 }
 
-Usage
-Session::validate_budget(std::string_view bytes, const Budget& budget, bool count_usage) {
-    return validate(bytes, budget, count_usage, {});
+py::object
+Session::call_one(py::handle fn, py::handle argument, std::string_view operation) {
+    return call_python(operation, [&] { return PyObject_CallOneArg(fn.ptr(), argument.ptr()); });
+}
+
+py::object
+Session::call(
+    py::handle fn,
+    const py::tuple& args,
+    const py::dict& kwargs,
+    std::string_view operation
+) {
+    return call_python(operation, [&] {
+        return PyObject_Call(fn.ptr(), args.ptr(), kwargs.empty() ? nullptr : kwargs.ptr());
+    });
 }
 
 Usage
-Session::validate_budget(const Bytes& bytes, const Budget& budget, bool count_usage) {
-    return validate(bytes.data(), budget, count_usage, bytes.data_);
-}
-
-Usage
-Session::validate(
-    std::string_view bytes,
+Session::validate_budget(
+    const Bytes& bytes,
     const Budget& budget,
-    bool count_usage,
-    const std::shared_ptr<const std::string>& stable_bytes
+    std::optional<std::string_view> output
 ) {
     Usage usage{};
     usage.bytes = bytes.size();
@@ -747,13 +855,14 @@ Session::validate(
             name,
             Level::stages,
             node ? node->id : 0,
-            node ? node->source_id : "",
-            node ? node->name : ""
+            node ? std::string_view(node->source_id) : std::string_view{},
+            node ? std::string_view(node->name) : std::string_view{}
         );
     };
-    if (count_usage) {
+    if (!active()) {
         auto span = make_span("output.validate");
-        usage.characters = utf8_characters(bytes);
+        if (output || trace_)
+            usage.characters = bytes.characters(output);
         span.input_bytes(usage.bytes);
         span.characters(usage.characters);
     }
@@ -764,8 +873,8 @@ Session::validate(
     }
     {
         auto span = make_span("budget.characters");
-        if (!count_usage && (budget.characters || budget.tokens))
-            usage.characters = utf8_characters(bytes);
+        if (!output && (budget.characters || budget.tokens))
+            usage.characters = bytes.characters();
         if (!usage.characters && (budget.characters || budget.tokens)) {
             span.fail("DecodeError");
             throw Error(ErrorCode::decode, "character and token budgets require valid UTF-8");
@@ -775,28 +884,29 @@ Session::validate(
             check("characters", *usage.characters, budget.characters, span);
         }
     }
-    if (!budget.tokens && (!count_usage || tokenizer_.is_none() || !usage.characters))
+    if (!budget.tokens && (!output || tokenizer_.is_none() || !usage.characters))
         return usage;
     auto span = make_span("budget.tokens");
     if (tokenizer_.is_none()) {
         span.fail("TypeMismatch");
         throw Error(ErrorCode::type, "a token budget requires an explicit tokenizer");
     }
-    if (stable_bytes && stable_bytes == last_token_bytes_) {
+    if (last_token_bytes_ && last_token_bytes_->same_storage(bytes)) {
         usage.tokens = last_token_count_;
         span.cache_hit(true);
     } else if (PyUnicode_Check(tokenizer_.ptr())) {
         const auto encoding = py::cast<std::string>(tokenizer_);
         try {
             py::gil_scoped_release release;
-            usage.tokens = token_count(bytes, encoding);
+            usage.tokens = token_count(output ? *output : bytes.view(), encoding);
         } catch (const std::exception& cause) {
             span.fail("OperationError");
             throw Error(ErrorCode::operation, cause.what());
         }
     } else {
         auto fn = PyCallable_Check(tokenizer_.ptr()) ? tokenizer_ : tokenizer_.attr("encode");
-        auto count = call(fn, py::make_tuple(py::str(bytes)), py::dict(), "tokenizer");
+        const auto text = output ? *output : bytes.view();
+        auto count = call_one(fn, py::str(text), "tokenizer");
         if (PyLong_Check(count.ptr()) && !PyBool_Check(count.ptr())) {
             const auto n = PyLong_AsSize_t(count.ptr());
             if (PyErr_Occurred()) {
@@ -808,10 +918,8 @@ Session::validate(
             usage.tokens = py::len(count);
         }
     }
-    if (stable_bytes) {
-        last_token_bytes_ = stable_bytes;
-        last_token_count_ = *usage.tokens;
-    }
+    last_token_bytes_ = bytes;
+    last_token_count_ = *usage.tokens;
     span.tokens(*usage.tokens);
     check("tokens", *usage.tokens, budget.tokens, span);
     return usage;

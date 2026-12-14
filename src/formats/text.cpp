@@ -1,7 +1,10 @@
 #include "syntwine/detail/formats/text.hpp"
 
+#include "syntwine/detail/bindings/dispatch.hpp"
+#include "syntwine/detail/core/program.hpp"
 #include "syntwine/detail/formats/text_algorithms.hpp"
 
+#include <array>
 #include <utility>
 
 namespace syntwine {
@@ -11,11 +14,17 @@ template <class Buffer>
 constexpr Kind string_kind = std::is_same_v<Buffer, Utf8> ? Kind::text : Kind::literal;
 
 template <class Buffer>
-const std::string&
-get_string(const Value& value) {
+const Buffer&
+get_buffer(const Value& value) {
     if (const auto* buffer = std::get_if<Buffer>(&value))
-        return buffer->data();
+        return *buffer;
     throw Error(ErrorCode::type, "expected " + std::string(kind_name(string_kind<Buffer>)));
+}
+
+template <class Buffer>
+std::string_view
+get_string(const Value& value) {
+    return get_buffer<Buffer>(value).view();
 }
 
 template <class Buffer>
@@ -55,7 +64,7 @@ public:
 private:
     static Buffer
     checked(Value value) {
-        get_string<Buffer>(value);
+        get_buffer<Buffer>(value);
         return std::get<Buffer>(std::move(value));
     }
 
@@ -97,47 +106,30 @@ template <class Input, class Buffer>
 Input
 concatenate(const Input& source, py::iterable parts, bool join) {
     std::vector<Operand<Buffer>> operands;
-    std::vector<NodePtr> deps;
+    std::vector<NodePtr> deps{source.node};
     for (const auto item : parts) {
         operands.emplace_back(item);
         operands.back().add_dependency(deps);
     }
-    return transform<Input>(
-        source,
+    return Input{make_node(
         join ? "text.join" : "concat",
         string_kind<Buffer>,
-        [operands = std::move(operands), join](Session& session, std::string_view input) -> Value {
-            std::vector<Buffer> values;
-            values.reserve(operands.size());
-            for (const auto& operand : operands)
-                values.push_back(operand.get(session));
-
-            py::gil_scoped_release release;
-            std::string output;
-            std::size_t size = join ? 0 : input.size();
-            for (std::size_t i = 0; i < values.size(); ++i) {
-                const auto extra = values[i].data().size();
-                if (extra > output.max_size() - size)
-                    throw std::length_error("concatenated result exceeds maximum string length");
-                size += extra;
-                if (join && i != 0) {
-                    if (input.size() > output.max_size() - size)
-                        throw std::length_error("joined result exceeds maximum string length");
-                    size += input.size();
-                }
-            }
-            output.reserve(size);
+        std::move(deps),
+        [root = source.node, operands = std::move(operands), join](Session& session) -> Value {
+            const auto input = Bytes(get_buffer<Buffer>(session.eval(root)));
+            std::vector<Bytes> values;
+            values.reserve(operands.size() + !join);
             if (!join)
-                output.append(input);
-            for (std::size_t i = 0; i < values.size(); ++i) {
-                if (join && i != 0)
-                    output.append(input);
-                output.append(values[i].data());
-            }
-            return Buffer{std::move(output)};
-        },
-        std::move(deps)
-    );
+                values.push_back(input);
+            for (const auto& operand : operands)
+                values.emplace_back(operand.get(session));
+            if (values.size() == 1 && session.custom_tokenizer())
+                return Buffer(std::string(values.front().view()));
+            return Buffer(
+                join_bytes(std::move(values), join ? std::optional(input) : std::nullopt)
+            );
+        }
+    )};
 }
 
 template <class Input, class Buffer>
@@ -191,8 +183,8 @@ substitute(const Input& source, py::handle old, py::handle replacement, std::ptr
             py::gil_scoped_release release;
             return Buffer{strings::replace(
                 data,
-                before.data(),
-                after.data(),
+                before.view(),
+                after.view(),
                 limit,
                 std::is_same_v<Buffer, Utf8>
             )};
@@ -202,22 +194,20 @@ substitute(const Input& source, py::handle old, py::handle replacement, std::ptr
 }
 
 Source
-boundary(const Literal& source, py::handle argument, bool prefix) {
+boundary(const Literal& source, py::handle argument, Edge side) {
     Operand<Bytes> operand(argument);
-    std::vector<NodePtr> deps;
+    std::vector<NodePtr> deps{source.node};
     operand.add_dependency(deps);
-    return transform<Source>(
-        source,
-        prefix ? "literal.starts_with" : "literal.ends_with",
+    return Source{make_node(
+        side == Edge::prefix ? "literal.starts_with" : "literal.ends_with",
         Kind::any,
-        [operand = std::move(operand), prefix](Session& session, std::string_view data) -> Value {
+        std::move(deps),
+        [root = source.node, operand = std::move(operand), side](Session& session) -> Value {
+            auto input = get_buffer<Bytes>(session.eval(root));
             auto other = operand.get(session);
-            return py::bool_(
-                prefix ? data.starts_with(other.data()) : data.ends_with(other.data())
-            );
-        },
-        std::move(deps)
-    );
+            return py::bool_(input.matches(side, other));
+        }
+    )};
 }
 
 Text
@@ -237,7 +227,7 @@ strip(const Text& source, py::handle chars, strings::Side side) {
         Kind::text,
         [operand = std::move(operand), side](Session& session, std::string_view data) -> Value {
             auto value = operand ? std::optional(operand->get(session)) : std::nullopt;
-            auto set = value ? std::string_view(value->data()) : std::string_view{};
+            auto set = value ? value->view() : std::string_view{};
             py::gil_scoped_release release;
             return Utf8{std::string(strings::strip(data, side, true, value ? &set : nullptr))};
         },
@@ -259,7 +249,7 @@ split(const Text& source, py::handle separator, std::ptrdiff_t limit) {
         Kind::any,
         [operand = std::move(operand), limit](Session& session, std::string_view data) -> Value {
             auto value = operand ? std::optional(operand->get(session)) : std::nullopt;
-            auto delimiter = value ? std::string_view(value->data()) : std::string_view{};
+            auto delimiter = value ? value->view() : std::string_view{};
             std::vector<std::string> parts;
             {
                 py::gil_scoped_release release;
@@ -458,30 +448,232 @@ struct Formatter {
     }
 };
 
+struct TextLeaf {
+    py::str value;
+    mutable std::optional<Utf8> encoding = {};
+
+    Value
+    operator()(Session& session) const {
+        if (encoding)
+            return *encoding;
+        auto text = session.encode_text(value);
+        // The transcoder can release the GIL. Keep the first published
+        // encoding and return this session's own storage to the caller.
+        if (!encoding)
+            encoding = text;
+        return text;
+    }
+};
+
+struct LiteralLeaf {
+    Bytes value;
+
+    Value
+    operator()(Session&) const {
+        return value;
+    }
+};
+
+struct EmptyTemplate {
+    Value
+    operator()(Session& session) const {
+        const auto value = session.eval(session.active()->dependencies.front());
+        const auto pattern = get_string<Utf8>(value);
+        if (pattern.find_first_of("{}") == std::string_view::npos && !session.custom_tokenizer())
+            return value;
+        return Utf8{Formatter{py::tuple(), py::dict()}.render(pattern)};
+    }
+};
+
 Text
-format(const Text& source, py::args args, py::kwargs kwargs) {
-    auto positional = py::reinterpret_borrow<py::tuple>(snapshot(args));
-    auto keywords = py::reinterpret_borrow<py::dict>(snapshot(kwargs));
-    auto deps = dependencies(positional);
-    auto keyword_deps = dependencies(keywords);
-    deps.insert(deps.end(), keyword_deps.begin(), keyword_deps.end());
-    // Formatting may invoke user-defined item, attribute, and __format__ methods.
-    deps.insert(deps.begin(), source.node);
-    return Text{make_node(
-        "text.format",
-        Kind::text,
-        std::move(deps),
-        [input = source.node,
-         positional = std::move(positional),
-         keywords = std::move(keywords)](Session& session) -> Value {
-            const auto value = session.eval(input);
-            auto args = to_python(session.resolve(positional)).cast<py::tuple>();
-            auto kwargs = to_python(session.resolve(keywords)).cast<py::dict>();
-            return Utf8{Formatter{args, kwargs}.render(get_string<Utf8>(value))};
-        },
-        false
-    )};
+empty_format(const Text& source) {
+    return Text{make_node("text.format", Kind::text, {source.node}, EmptyTemplate{}, false)};
 }
+
+py::handle
+literal_operand(py::handle value) {
+    if (PyUnicode_CheckExact(value.ptr())
+        || PyLong_CheckExact(value.ptr())
+        || PyBool_Check(value.ptr())
+        || value.is_none())
+        return value;
+    const auto* text = binding::exact<Text>(value.ptr(), py::type::handle_of<Text>());
+    if (!text)
+        return {};
+    const auto* leaf = text->node->compute.target<TextLeaf>();
+    if (!leaf || !PyUnicode_CheckExact(leaf->value.ptr()))
+        return {};
+    // Resolution encodes even an unused Text argument before formatting.
+    (void)python_utf8(leaf->value);
+    return leaf->value;
+}
+
+// Exact built-ins have fixed spellings for empty format specifications.
+// Keep arbitrary-precision integers on Python's decimal-limit-aware path.
+std::optional<std::string_view>
+immediate(py::handle value, Program& code) {
+    if (!value)
+        return {};
+    if (PyUnicode_CheckExact(value.ptr()))
+        return python_utf8(value);
+    if (value.is_none())
+        return "None";
+    if (PyBool_Check(value.ptr()))
+        return value.ptr() == Py_True ? "True" : "False";
+    int overflow = 0;
+    const auto number = PyLong_AsLongLongAndOverflow(value.ptr(), &overflow);
+    if (overflow)
+        return {};
+    return code.decimals.emplace_front(std::to_string(number));
+}
+
+struct Template {
+    Arguments arguments;
+
+    Value
+    operator()(Session& session) const {
+        const auto value = session.eval(session.active()->dependencies.front());
+        const auto resolved = arguments.resolve(session);
+        const auto pattern = get_string<Utf8>(value);
+        if (pattern.find_first_of("{}") == std::string::npos && !session.custom_tokenizer())
+            return value;
+        return Utf8{Formatter{resolved.positional, resolved.keywords}.render(pattern)};
+    }
+
+    // Even unused operands normally run, so classify them before emitting.
+    bool
+    emit(std::string_view pattern, Program& code, std::vector<std::string_view>& spans) const {
+        for (auto item : arguments.positional)
+            if (!literal_operand(item))
+                return false;
+
+        // The validation pass has already resolved each direct operand.
+        // Borrow a few names to avoid constructing and hashing Python strings
+        // again when the same fields occur in the format.
+        struct Field {
+            std::string_view name;
+            py::handle value;
+        };
+
+        std::array<Field, 8> fields;
+        std::size_t count = 0;
+        for (auto [key, value] : arguments.keywords) {
+            if (!PyUnicode_CheckExact(key.ptr()))
+                return false;
+            const auto part = literal_operand(value);
+            if (!part)
+                return false;
+            if (count < fields.size() && PyUnicode_IS_ASCII(key.ptr()))
+                fields[count++] = {python_utf8(key), part};
+        }
+
+        Formatter formatter{arguments.positional, arguments.keywords};
+        while (!pattern.empty()) {
+            const auto open = pattern.find_first_of("{}");
+            if (open)
+                spans.push_back(pattern.substr(0, open));
+            if (open == std::string_view::npos)
+                break;
+            pattern.remove_prefix(open);
+            if (pattern.size() > 1 && pattern[0] == pattern[1]) {
+                spans.push_back(pattern.substr(0, 1));
+                pattern.remove_prefix(2);
+                continue;
+            }
+            const auto end = pattern.find_first_of("{}!:[.", 1);
+            if (pattern.front() != '{' || end == std::string_view::npos || pattern[end] != '}')
+                return false;
+            const auto name = pattern.substr(1, end - 1);
+            // A long numeric index depends on the interpreter's decimal limit.
+            if (name.size() > 64)
+                return false;
+            py::handle value;
+            if (!name.empty() && !decimal(name)) {
+                for (const auto& field : std::span(fields).first(count))
+                    if (field.name == name) {
+                        value = field.value;
+                        break;
+                    }
+            }
+            if (!value)
+                value = literal_operand(formatter.head(name));
+            const auto part = immediate(value, code);
+            if (!part)
+                return false;
+            spans.push_back(*part);
+            pattern.remove_prefix(end + 1);
+        }
+        return true;
+    }
+};
+
+Text
+formatted(std::vector<NodePtr> deps, Arguments arguments) {
+    // Formatting may invoke user-defined item, attribute, and __format__ methods.
+    return Text{
+        make_node("text.format", Kind::text, std::move(deps), Template{std::move(arguments)}, false)
+    };
+}
+
+Text
+format(const Text& source, const py::tuple& args, const py::dict& kwargs) {
+    if (args.empty() && kwargs.empty())
+        return empty_format(source);
+    std::vector<NodePtr> deps{source.node};
+    auto arguments = Arguments::capture(args, kwargs, deps);
+    return formatted(std::move(deps), std::move(arguments));
+}
+
+template <class T, class Input, auto Create>
+struct Initialize : binding::Builder<T> {
+    PyObject*
+    invoke(PyObject* const* args, Py_ssize_t n, PyObject* names) const {
+        if (n != 2 || names || !this->fresh(args[0]) || !Input::check_(args[1]))
+            return nullptr;
+        this->initialize(args[0], Create(py::reinterpret_borrow<Input>(args[1])));
+        return Py_NewRef(Py_None);
+    }
+};
+
+struct FormatText : binding::Builder<Text> {
+    PyObject*
+    invoke(PyObject* const* args, Py_ssize_t n, PyObject* names) const {
+        const auto* self = n ? binding::exact<Text>(args[0], cls) : nullptr;
+        if (!self)
+            return nullptr;
+        const auto keywords = names ? PyTuple_GET_SIZE(names) : 0;
+        if (n == 1 && !keywords)
+            return box(empty_format(*self));
+
+        // Immutable scalars need no container snapshot. Capture direct Text
+        // dependencies in the same positional-then-keyword order as Arguments.
+        std::vector<NodePtr> deps{self->node};
+        for (Py_ssize_t i = 1; i < n + keywords; ++i) {
+            auto* item = args[i];
+            if (PyUnicode_CheckExact(item)
+                || PyLong_CheckExact(item)
+                || PyBool_Check(item)
+                || PyFloat_CheckExact(item)
+                || PyBytes_CheckExact(item)
+                || item == Py_None)
+                continue;
+            const auto* text = binding::exact<Text>(item, cls);
+            if (!text)
+                return nullptr;
+            deps.push_back(text->node);
+        }
+        Arguments captured{py::tuple(n - 1), py::dict()};
+        for (Py_ssize_t i = 1; i < n; ++i)
+            PyTuple_SET_ITEM(captured.positional.ptr(), i - 1, Py_NewRef(args[i]));
+        for (Py_ssize_t i = 0; i < keywords; ++i) {
+            auto* key = PyTuple_GET_ITEM(names, i);
+            if (!PyUnicode_CheckExact(key)
+                || PyDict_SetItem(captured.keywords.ptr(), key, args[n + i]) < 0)
+                return nullptr;
+        }
+        return box(formatted(std::move(deps), std::move(captured)));
+    }
+};
 
 Literal
 encode(const Text& source, std::string encoding) {
@@ -492,8 +684,7 @@ encode(const Text& source, std::string encoding) {
             {source.node},
             [input = source.node](Session& session) -> Value {
                 const auto text = session.eval(input);
-                get_string<Utf8>(text);
-                return Bytes{std::get<Utf8>(text)};
+                return Bytes{get_buffer<Utf8>(text)};
             }
         )};
     }
@@ -521,19 +712,73 @@ encode(const Text& source, std::string encoding) {
 
 Literal
 literal_source(py::bytes value) {
-    auto buffer = Bytes{value.cast<std::string>()};
-    return Literal{
-        make_node("literal", Kind::literal, {}, [buffer = std::move(buffer)](Session&) -> Value {
-            return buffer;
-        })
-    };
+    return Literal{make_node(
+        "literal",
+        Kind::literal,
+        {},
+        LiteralLeaf{Bytes::from_python_bytes(std::move(value))}
+    )};
 }
 
 Text
 text_source(py::str value) {
-    return Text{make_node("text", Kind::text, {}, [value = std::move(value)](Session&) {
-        return from_python(value, Kind::text);
-    })};
+    return Text{make_node("text", Kind::text, {}, TextLeaf{std::move(value)})};
+}
+
+bool
+wide_text_input(const Node& node) noexcept {
+    const auto* leaf = node.compute.target<TextLeaf>();
+    if (!leaf || !PyUnicode_CheckExact(leaf->value.ptr()))
+        return false;
+    auto* value = leaf->value.ptr();
+    return !PyUnicode_IS_ASCII(value)
+           && static_cast<std::size_t>(PyUnicode_GET_LENGTH(value)) >= wide_count_min;
+}
+
+std::optional<std::size_t>
+emit_literal(const Node& node, Program& code, std::vector<std::string_view>& spans, bool joined) {
+    if (node.kind == Kind::literal) {
+        const auto* bytes = node.compute.target<LiteralLeaf>();
+        if (!bytes)
+            return {};
+        if (!joined && bytes->value.size() >= 16384)
+            return {};
+        spans.push_back(bytes->value.view());
+        return bytes->value.characters();
+    }
+    if (node.kind != Kind::text)
+        return {};
+    const auto operation = !node.dependencies.empty();
+    const auto empty = operation && node.compute.target<EmptyTemplate>();
+    const auto* expr = operation && !empty ? node.compute.target<Template>() : nullptr;
+    if (operation && !empty && !expr)
+        return {};
+    const auto& input = operation ? *node.dependencies.front() : node;
+    const auto* leaf = input.compute.target<TextLeaf>();
+    if (!leaf
+        || !PyUnicode_CheckExact(leaf->value.ptr())
+        || (!joined && PyUnicode_GET_LENGTH(leaf->value.ptr()) >= 16384))
+        return {};
+    auto* value = leaf->value.ptr();
+    const auto text = PyUnicode_IS_ASCII(value)
+                          ? std::string_view(
+                                static_cast<const char*>(PyUnicode_DATA(value)),
+                                PyUnicode_GET_LENGTH(value)
+                            )
+                          : (leaf->encoding ? leaf->encoding->view() : python_utf8(leaf->value));
+    if (!expr) {
+        if (empty && (text.contains('{') || text.contains('}')))
+            return {};
+        spans.push_back(text);
+        return PyUnicode_GET_LENGTH(leaf->value.ptr());
+    }
+    const auto first = spans.size();
+    if (!expr->emit(text, code, spans))
+        return {};
+    std::size_t count = 0;
+    for (auto part : std::span(spans).subspan(first))
+        count += strings::count(part);
+    return count;
 }
 
 void
@@ -557,12 +802,16 @@ bind_text(py::module_& module) {
         .def("replace_bytes", &substitute<Literal, Bytes>, "old"_a, "new"_a, "count"_a = -1)
         .def(
             "starts_with",
-            [](const Literal& self, py::handle prefix) { return boundary(self, prefix, true); },
+            [](const Literal& self, py::handle prefix) {
+                return boundary(self, prefix, Edge::prefix);
+            },
             "prefix"_a
         )
         .def(
             "ends_with",
-            [](const Literal& self, py::handle suffix) { return boundary(self, suffix, false); },
+            [](const Literal& self, py::handle suffix) {
+                return boundary(self, suffix, Edge::suffix);
+            },
             "suffix"_a
         )
         .def(
@@ -667,8 +916,19 @@ bind_text(py::module_& module) {
             },
             "style"_a = "lf"
         )
-        .def("format", &format)
+        .def(
+            "format",
+            [](const Text& self, py::args args, py::kwargs kwargs) {
+                return format(self, args, kwargs);
+            }
+        )
         .def("encode", &encode, "encoding"_a = "utf-8");
+    binding::install<Initialize<Text, py::str, text_source>>(module.attr("Text"), "__init__");
+    binding::install<Initialize<Literal, py::bytes, literal_source>>(
+        module.attr("Literal"),
+        "__init__"
+    );
+    binding::install<FormatText>(module.attr("Text"), "format");
 }
 
 } // namespace syntwine

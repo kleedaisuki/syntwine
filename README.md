@@ -9,6 +9,19 @@ For Codex and compatible agents, [`$syntwine`](.agents/skills/syntwine/SKILL.md)
 provides a quick start and task-specific references for formats, lazy graphs,
 and build diagnostics.
 
+## Install
+
+Download a wheel for CPython 3.15 from the
+[GitHub releases](https://github.com/kleedaisuki/syntwine/releases/latest).
+Choose Linux x86-64 (glibc 2.34+), Windows x86-64, or macOS 11+ on
+Apple Silicon. From the download directory:
+
+```sh
+python -m pip install --upgrade <wheel-filename>
+```
+
+For a source build, see [Develop](#develop).
+
 ## Assemble and build
 
 ```python
@@ -181,6 +194,15 @@ python -P -m unittest discover -s tests/python -v
 
 To check the consumer typing examples, run
 `mypy --strict --python-version 3.15 tests/python/typing_contract.py`.
+
+The [release-candidate comparison](benchmarks/measurements/2026-12-14-4perf.md)
+separates construction, first delivery and reuse of a small document. The
+[full study](benchmarks/measurements/2026-12-14.md) also measures exact counts
+on previously unseen Python strings, UTF-8 bytes and files.
+The string experiment covers 1, 2, 4, 8 and 16 logical CPUs and reports
+response time separately from total CPU work. The
+[performance guide](benchmarks/README.md) includes the public inputs and
+commands to repeat the measurements locally.
 
 ### Native development with CMake and clangd
 

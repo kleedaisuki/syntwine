@@ -1,17 +1,18 @@
 #include "syntwine/detail/formats/json.hpp"
-#include "syntwine/detail/platform/utf8.hpp"
 
 #include <jsoncons_ext/jsonpath/jsonpath.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <ranges>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace syntwine {
-namespace {
 
 using Json = JsonTree;
 using Tag = jsoncons::semantic_tag;
+using Member = Json::object::value_type;
 
 py::object
 json_to_python(const Json& value) {
@@ -31,9 +32,12 @@ json_to_python(const Json& value) {
         return result;
     }
     case jsoncons::json_type::array: {
-        py::list result;
-        for (const auto& element : value.array_range())
-            result.append(json_to_python(element));
+        py::list result(value.size());
+        Py_ssize_t i = 0;
+        for (const auto& element : value.array_range()) {
+            PyList_SET_ITEM(result.ptr(), i, json_to_python(element).release().ptr());
+            ++i;
+        }
         return result;
     }
     case jsoncons::json_type::string:
@@ -53,29 +57,195 @@ json_to_python(const Json& value) {
     }
 }
 
+namespace {
+
+struct FieldEdit {
+    std::string name;
+    std::optional<Json> value;
+};
+
+struct ElementEdit {
+    std::size_t index;
+    std::optional<Json> value;
+};
+
+using Change = std::variant<FieldEdit, ElementEdit, std::vector<Json>>;
+
+Json
+edit_object(const Json& base, std::vector<Change>& pending) {
+    // A replacement keeps its slot. A remove followed by a set creates a
+    // new slot at the position of that set, even if it is overwritten again.
+    struct Update {
+        FieldEdit* first = nullptr;
+        FieldEdit* last = nullptr;
+        bool removed = false;
+    };
+
+    std::unordered_map<std::string_view, Update> fields;
+    fields.reserve(pending.size());
+    for (auto& step : pending | std::views::reverse) {
+        auto& field = std::get<FieldEdit>(step);
+        auto& update = fields[field.name];
+        if (!field.value) {
+            update = {.removed = true};
+            continue;
+        }
+        if (!update.first)
+            update.first = &field;
+        update.last = &field;
+    }
+
+    Json result(jsoncons::json_object_arg);
+    result.reserve(base.size() + fields.size());
+    for (const auto& member : base.object_range()) {
+        const auto it = fields.find(member.key());
+        if (it == fields.end()) {
+            JsonPolicy::append_unique(result, member.key(), member.value());
+            continue;
+        }
+        auto& update = it->second;
+        if (update.removed)
+            continue;
+        JsonPolicy::append_unique(result, member.key(), std::move(*update.last->value));
+        update.first = nullptr;
+    }
+    for (auto& step : pending | std::views::reverse) {
+        auto& field = std::get<FieldEdit>(step);
+        auto& update = fields.at(field.name);
+        if (update.first == &field)
+            JsonPolicy::append_unique(result, field.name, std::move(*update.last->value));
+    }
+    return result;
+}
+
+Json
+edit_array(const Json& base, std::vector<Change>& pending, std::size_t length) {
+    auto result = base;
+    result.reserve(length);
+    for (auto& step : pending | std::views::reverse) {
+        if (auto* items = std::get_if<std::vector<Json>>(&step)) {
+            for (auto& item : *items)
+                result.push_back(std::move(item));
+            continue;
+        }
+        auto& entry = std::get<ElementEdit>(step);
+        if (entry.value)
+            result[entry.index] = std::move(*entry.value);
+        else
+            result.erase(result.array_range().begin() + static_cast<std::ptrdiff_t>(entry.index));
+    }
+    return result;
+}
+
+// Resolve operands and check bounds at the original node. Only tree copying
+// is deferred; the root kind and logical array length suffice for edits.
+class JsonView {
+    struct Edit {
+        std::shared_ptr<Edit> previous;
+        std::size_t length;
+        Change change;
+    };
+
+public:
+    explicit JsonView(std::shared_ptr<const Json> base)
+        : base_(std::move(base)) {}
+
+    bool
+    is_object() const {
+        return base_->is_object();
+    }
+
+    bool
+    is_array() const {
+        return base_->is_array();
+    }
+
+    std::size_t
+    length() const {
+        return edits_ ? edits_->length : base_->size();
+    }
+
+    void
+    add(std::size_t length, Change change) {
+        edits_ = std::make_shared<Edit>(std::move(edits_), length, std::move(change));
+    }
+
+    const std::shared_ptr<const Json>&
+    read() const {
+        if (edits_)
+            base_ = std::make_shared<const Json>(apply(std::move(edits_)));
+        return base_;
+    }
+
+    Json
+    copy() const {
+        return edits_ ? apply(edits_) : *base_;
+    }
+
+private:
+    Json
+    apply(std::shared_ptr<Edit> edit) const {
+        const auto size = edit->length;
+        std::vector<Change> pending;
+        for (; edit; edit = edit->previous) {
+            if (edit.use_count() == 1)
+                pending.push_back(std::move(edit->change));
+            else
+                pending.push_back(edit->change);
+        }
+        return is_object() ? edit_object(*base_, pending) : edit_array(*base_, pending, size);
+    }
+
+    mutable std::shared_ptr<const Json> base_;
+    mutable std::shared_ptr<Edit> edits_;
+};
+
 struct JsonValue final : FormatValue {
-    JsonValue(Json value, std::optional<std::string> original, std::optional<unsigned> indent = {})
-        : JsonValue(std::make_shared<const Json>(std::move(value)), std::move(original), indent) {}
+    using Contents = std::variant<JsonView, JsonTape>;
 
     JsonValue(
-        std::shared_ptr<const Json> value,
-        std::optional<std::string> original,
+        Contents value,
+        std::optional<Bytes> original = {},
         std::optional<unsigned> indent = {}
     )
-        : tree(std::move(value)),
+        : contents(std::move(value)),
           source(std::move(original)),
           indentation(indent) {}
+
+    const JsonView&
+    view() const {
+        if (const auto* tape = std::get_if<JsonTape>(&contents)) {
+            auto tree = std::make_shared<const Json>(tape->decode());
+            contents.emplace<JsonView>(std::move(tree));
+        }
+        return std::get<JsonView>(contents);
+    }
+
+    Json
+    copy() const {
+        // A consumer like sort_keys needs an owned tree. Decode directly into
+        // that copy, keeping the parsed input available to other branches.
+        if (const auto* tape = std::get_if<JsonTape>(&contents))
+            return tape->decode();
+        return std::get<JsonView>(contents).copy();
+    }
 
     Kind
     kind() const noexcept override {
         return Kind::json;
     }
 
+    Bytes
+    serialize_bytes() const override {
+        return source ? *source : Bytes(serialize());
+    }
+
     std::string
     serialize() const override {
         if (source)
-            return *source;
+            return std::string(source->view());
         std::string result;
+        const auto& tree = view().read();
         try {
             if (indentation) {
                 // jsoncons uses an 8-bit indent width; produce general widths without a lossy cast.
@@ -98,7 +268,9 @@ struct JsonValue final : FormatValue {
 
     py::object
     to_python() const override {
-        return json_to_python(*tree);
+        if (const auto* tape = std::get_if<JsonTape>(&contents))
+            return tape->to_python();
+        return json_to_python(*view().read());
     }
 
     static std::string
@@ -120,9 +292,27 @@ struct JsonValue final : FormatValue {
         return result;
     }
 
-    std::shared_ptr<const Json> tree;
-    std::optional<std::string> source;
+    const Json*
+    field(const Json& tree, std::string_view name) const {
+        if (!index && tree.size() > Json::object::bloom_bytes && scanned / tree.size() >= 16) {
+            index = std::make_unique<JsonIndex<const Member>>(tree.size());
+            for (const auto& entry : tree.object_range())
+                (*index)[entry.key()] = &entry;
+        }
+        if (index) {
+            const auto* entry = (*index)[name];
+            return entry ? &entry->value() : nullptr;
+        }
+        const auto it = tree.find(name);
+        scanned += static_cast<std::size_t>(it - tree.object_range().begin());
+        return it == tree.object_range().end() ? nullptr : &it->value();
+    }
+
+    mutable Contents contents;
+    std::optional<Bytes> source;
     std::optional<unsigned> indentation;
+    mutable std::size_t scanned = 0;
+    mutable std::unique_ptr<JsonIndex<const Member>> index;
 };
 
 const JsonValue&
@@ -134,12 +324,16 @@ json_document(const Value& value) {
 }
 
 Value
-parse_json(std::string_view source) {
-    if (!utf8_characters(source))
+parse_json(const Bytes& source) {
+    py::gil_scoped_release release;
+    if (!source.characters())
         throw Error(ErrorCode::parse, "JSON source must be valid UTF-8");
     try {
-        auto tree = Json::parse(source, jsoncons::json_options{}.allow_comments(false));
-        return make_json(std::move(tree), std::string(source));
+        if (auto tape = JsonTape::read(source))
+            return std::make_shared<const JsonValue>(std::move(*tape), source);
+        // Preserve the established parser's syntax diagnostics and depth policy.
+        auto tree = Json::parse(source.view(), jsoncons::json_options{}.allow_comments(false));
+        return make_json(std::move(tree), source);
     } catch (const jsoncons::ser_error& e) {
         throw Error(
             ErrorCode::parse,
@@ -149,21 +343,26 @@ parse_json(std::string_view source) {
     }
 }
 
-std::string
-json_pyscalar_string(py::handle value) {
-    return std::get<Utf8>(from_python(value)).data();
-}
-
 Json json_from_python_impl(py::handle value, std::unordered_set<PyObject*>& stack);
 
 Json
 json_container(py::handle value, std::unordered_set<PyObject*>& stack) {
     if (py::isinstance<py::dict>(value)) {
         Json result(jsoncons::json_object_arg);
-        for (const auto& [key, child] : py::reinterpret_borrow<py::dict>(value)) {
+        const auto mapping = py::reinterpret_borrow<py::dict>(value);
+        result.reserve(mapping.size());
+        // A str subclass can redefine equality, making distinct keys equal in UTF-8.
+        bool unique = true;
+        for (const auto& [key, child] : mapping) {
             if (!py::isinstance<py::str>(key))
                 throw Error(ErrorCode::type, "JSON object keys must be str");
-            result.try_emplace(json_pyscalar_string(key), json_from_python_impl(child, stack));
+            auto item = json_from_python_impl(child, stack);
+            const auto name = python_utf8(key);
+            unique = unique && PyUnicode_CheckExact(key.ptr());
+            if (unique)
+                JsonPolicy::append_unique(result, name, std::move(item));
+            else
+                result.try_emplace(name, std::move(item));
         }
         return result;
     }
@@ -209,7 +408,7 @@ json_from_python_impl(py::handle value, std::unordered_set<PyObject*>& stack) {
         return number;
     }
     if (py::isinstance<py::str>(value))
-        return Json(json_pyscalar_string(value));
+        return Json(python_utf8(value));
     if (!py::isinstance<py::dict>(value)
         && !py::isinstance<py::list>(value)
         && !py::isinstance<py::tuple>(value))
@@ -225,9 +424,9 @@ Json
 json_from_value(const Value& value) {
     if (const auto* formatted = std::get_if<std::shared_ptr<const FormatValue>>(&value);
         formatted && (*formatted)->kind() == Kind::json)
-        return json_tree(value);
+        return json_document(value).copy();
     if (const auto* text = std::get_if<Utf8>(&value))
-        return Json(text->data());
+        return Json(text->view());
     if (std::holds_alternative<std::monostate>(value))
         return Json::null();
     if (const auto* object = std::get_if<py::object>(&value)) {
@@ -269,7 +468,14 @@ struct JsonKey {
 };
 
 JsonKey
-json_key(const Value& key) {
+json_key(Session& session, py::handle operand) {
+    // Literal keys need no intermediate document buffer. Decode them at the
+    // operation, just like a key computed by another node.
+    if (PyUnicode_CheckExact(operand.ptr()))
+        return {std::string(python_utf8(operand))};
+    const auto key = session.resolve(operand);
+    if (const auto* text = std::get_if<Utf8>(&key))
+        return {std::string(text->view())};
     auto v = json_from_value(key);
     if (json_string(v))
         return {v.as_string()};
@@ -279,11 +485,9 @@ json_key(const Value& key) {
 }
 
 const Json*
-get(const Json& tree, const JsonKey& key) {
-    if (tree.is_object()) {
-        const auto it = tree.find(key.name());
-        return it == tree.object_range().end() ? nullptr : &it->value();
-    }
+get(const JsonValue& doc, const Json& tree, const JsonKey& key) {
+    if (tree.is_object())
+        return doc.field(tree, key.name());
     if (tree.is_array()) {
         const auto index = key.index(tree.size());
         return index ? &tree[*index] : nullptr;
@@ -292,53 +496,67 @@ get(const Json& tree, const JsonKey& key) {
 }
 
 void
-assign(Json& tree, const JsonKey& key, Json value) {
-    if (tree.is_object()) {
-        tree.insert_or_assign(key.name(), std::move(value));
+update(JsonView& view, const JsonKey& key, std::optional<Json> value = {}) {
+    if (view.is_object()) {
+        view.add(0, FieldEdit{key.name(), std::move(value)});
         return;
     }
-    if (tree.is_array()) {
-        if (const auto index = key.index(tree.size())) {
-            tree[*index] = std::move(value);
-            return;
-        }
-        throw Error(ErrorCode::operation, "JSON array index out of bounds");
+    if (!view.is_array())
+        throw Error(ErrorCode::type, "expected a JSON array or object");
+    const auto length = view.length();
+    const auto index = key.index(length);
+    if (value) {
+        if (!index)
+            throw Error(ErrorCode::operation, "JSON array index out of bounds");
+        view.add(length, ElementEdit{*index, std::move(value)});
+    } else if (index) {
+        view.add(length - 1, ElementEdit{*index, std::nullopt});
     }
-    throw Error(ErrorCode::type, "expected a JSON array or object");
+}
+
+void merge(Json& left, Json& right, std::string_view policy, std::vector<std::string_view>& path);
+
+void
+merge_objects(
+    Json& left,
+    Json& right,
+    std::string_view policy,
+    std::vector<std::string_view>& path
+) {
+    std::optional<JsonIndex<Member>> index;
+    if (right.size() > 16 && left.size() + right.size() > Json::object::bloom_bytes) {
+        // Reserve before borrowing members. The incoming keys are distinct,
+        // so only entries that already existed can cause conflicts.
+        left.reserve(left.size() + right.size());
+        index.emplace(left.size());
+        for (auto& field : left.object_range())
+            (*index)[field.key()] = &field;
+    }
+    auto find = [&](std::string_view key) -> Member* {
+        if (index)
+            return (*index)[key];
+        auto it = left.find(key);
+        return it == left.object_range().end() ? nullptr : &*it;
+    };
+    for (auto& item : right.object_range()) {
+        const auto& key = item.key();
+        auto* existing = find(key);
+        if (!existing) {
+            JsonPolicy::append_unique(left, key, std::move(item.value()));
+            continue;
+        }
+        path.push_back(key);
+        merge(existing->value(), item.value(), policy, path);
+        path.pop_back();
+    }
 }
 
 void
-remove(Json& tree, const JsonKey& key) {
-    if (tree.is_object()) {
-        tree.erase(key.name());
-        return;
-    }
-    if (tree.is_array()) {
-        if (const auto index = key.index(tree.size()))
-            tree.erase(tree.array_range().begin() + static_cast<std::ptrdiff_t>(*index));
-        return;
-    }
-    throw Error(ErrorCode::type, "expected a JSON array or object");
-}
-
-void
-merge(Json& left, const Json& right, std::string_view policy, std::vector<std::string_view>& path) {
-    if (left.is_object() && right.is_object()) {
-        for (const auto& item : right.object_range()) {
-            const auto key = item.key();
-            auto it = left.find(key);
-            if (it == left.object_range().end())
-                left.try_emplace(key, item.value());
-            else {
-                path.push_back(key);
-                merge(it->value(), item.value(), policy, path);
-                path.pop_back();
-            }
-        }
-        return;
-    }
+merge(Json& left, Json& right, std::string_view policy, std::vector<std::string_view>& path) {
+    if (left.is_object() && right.is_object())
+        return merge_objects(left, right, policy, path);
     if (policy == "right")
-        left = right;
+        left = std::move(right);
     else if (policy == "error" && left != right) {
         std::string message = "conflicting JSON merge values at $";
         for (const auto key : path) {
@@ -350,32 +568,58 @@ merge(Json& left, const Json& right, std::string_view policy, std::vector<std::s
     }
 }
 
-Json
-sorted_keys(const Json& tree) {
+void
+sort_keys(Json& tree) {
     if (tree.is_array()) {
-        Json result(jsoncons::json_array_arg);
-        result.reserve(tree.size());
-        for (const auto& element : tree.array_range())
-            result.push_back(sorted_keys(element));
-        return result;
+        for (auto& element : tree.array_range())
+            sort_keys(element);
+        return;
     }
     if (!tree.is_object())
-        return tree;
-    std::vector<std::string_view> keys;
-    keys.reserve(tree.size());
-    for (const auto& item : tree.object_range())
-        keys.emplace_back(item.key());
-    std::ranges::sort(keys);
-    Json result(jsoncons::json_object_arg);
-    for (auto key : keys)
-        result.try_emplace(key, sorted_keys(tree.at(key)));
-    return result;
+        return;
+    auto members = tree.object_range();
+    if (tree.size() > 1)
+        std::sort(members.begin(), members.end(), [](const auto& a, const auto& b) {
+            return a.key() < b.key();
+        });
+    for (auto& item : members)
+        sort_keys(item.value());
 }
 
 void
 append_dependencies(std::vector<NodePtr>& refs, py::handle value) {
     auto operands = dependencies(value);
     refs.insert(refs.end(), operands.begin(), operands.end());
+}
+
+std::optional<Value>
+project(const JsonValue& doc, const JsonKey& key, Kind kind) {
+    const auto* tape = std::get_if<JsonTape>(&doc.contents);
+    if (auto rows = tape ? tape->rows() : std::nullopt) {
+        auto index = key.index(*rows);
+        if (!index)
+            return {};
+        if (kind == Kind::text)
+            throw Error(ErrorCode::type, "JSON value is not a string");
+        return std::make_shared<const JsonValue>(tape->row(*index));
+    }
+    if (tape && tape->is_object()) {
+        auto item = tape->field(key.name());
+        if (!item)
+            return {};
+        if (kind == Kind::text)
+            return item->text();
+        return std::make_shared<const JsonValue>(std::move(*item));
+    }
+    const auto& tree = doc.view().read();
+    const auto* item = get(doc, *tree, key);
+    if (!item)
+        return {};
+    if (kind == Kind::json)
+        return std::make_shared<const JsonValue>(JsonView{std::shared_ptr<const Json>(tree, item)});
+    if (!json_string(*item))
+        throw Error(ErrorCode::type, "JSON value is not a string");
+    return Utf8(item->as_string());
 }
 
 NodePtr
@@ -396,18 +640,9 @@ json_get(const JSON& source, py::object key, const py::args& defaults, Kind resu
          result_type](Session& s) -> Value {
             const auto input = s.eval(node);
             const auto& doc = json_document(input);
-            const auto resolved_key = json_key(s.resolve(key));
-            const auto* result = get(*doc.tree, resolved_key);
-            if (result) {
-                if (result_type == Kind::json)
-                    return std::make_shared<const JsonValue>(
-                        std::shared_ptr<const Json>(doc.tree, result),
-                        std::nullopt
-                    );
-                if (!json_string(*result))
-                    throw Error(ErrorCode::type, "JSON value is not a string");
-                return Utf8(result->as_string());
-            }
+            const auto resolved_key = json_key(s, key);
+            if (auto item = project(doc, resolved_key, result_type))
+                return std::move(*item);
             if (!default_value)
                 throw Error(
                     ErrorCode::operation,
@@ -434,9 +669,7 @@ json_filter(const JSON& source, py::object fn) {
             const auto& tree = json_tree(input);
             auto keep = [&](const Json& value) {
                 py::gil_scoped_acquire gil;
-                const auto result =
-                    session
-                        .call(fn, py::make_tuple(json_to_python(value)), py::dict{}, "json.filter");
+                const auto result = session.call_one(fn, json_to_python(value), "json.filter");
                 const auto truth = PyObject_IsTrue(result.ptr());
                 if (truth < 0)
                     throw py::error_already_set();
@@ -453,7 +686,7 @@ json_filter(const JSON& source, py::object fn) {
                 Json out(jsoncons::json_object_arg);
                 for (const auto& item : tree.object_range())
                     if (keep(item.value()))
-                        out.try_emplace(item.key(), item.value());
+                        JsonPolicy::append_unique(out, item.key(), item.value());
                 return make_json(std::move(out));
             }
             throw Error(ErrorCode::type, "JSON filter requires an array or object");
@@ -465,13 +698,14 @@ json_filter(const JSON& source, py::object fn) {
 } // namespace
 
 Value
-make_json(JsonTree value, std::optional<std::string> source) {
-    return std::make_shared<const JsonValue>(std::move(value), std::move(source));
+make_json(JsonTree value, std::optional<Bytes> source) {
+    auto root = std::make_shared<const Json>(std::move(value));
+    return std::make_shared<const JsonValue>(JsonView{std::move(root)}, std::move(source));
 }
 
 const JsonTree&
 json_tree(const Value& value) {
-    return *json_document(value).tree;
+    return *json_document(value).view().read();
 }
 
 JsonTree
@@ -507,14 +741,9 @@ minify_valid_json(std::string_view source) {
 
 void
 bind_json(py::module_& module) {
-    register_format(
-        Kind::json,
-        [](std::string_view input) {
-            py::gil_scoped_release release;
-            return parse_json(input);
-        },
-        [](py::handle value) { return make_json(json_from_python(value)); }
-    );
+    register_format(Kind::json, parse_json, [](py::handle value) {
+        return make_json(json_from_python(value));
+    });
     py::class_<JSON, Source>(module, "JSON")
         .def(
             py::init([](py::str input) {
@@ -524,8 +753,7 @@ bind_json(py::module_& module) {
                     {},
                     [input = std::move(input)](Session& s) {
                         const auto raw = s.resolve(input);
-                        py::gil_scoped_release release;
-                        return parse_json(std::get<Utf8>(raw).data());
+                        return parse_json(Bytes(std::get<Utf8>(raw)));
                     },
                     true,
                     {},
@@ -577,9 +805,9 @@ bind_json(py::module_& module) {
                     Kind::json,
                     std::move(refs),
                     [node = self.node, key = std::move(key), value = std::move(value)](Session& s) {
-                        auto tree = json_tree(s.eval(node));
-                        assign(tree, json_key(s.resolve(key)), json_from_value(s.resolve(value)));
-                        return make_json(std::move(tree));
+                        auto view = json_document(s.eval(node)).view();
+                        update(view, json_key(s, key), json_from_value(s.resolve(value)));
+                        return std::make_shared<const JsonValue>(std::move(view));
                     }
                 ));
             },
@@ -596,9 +824,9 @@ bind_json(py::module_& module) {
                     Kind::json,
                     std::move(refs),
                     [node = self.node, key = std::move(key)](Session& s) {
-                        auto tree = json_tree(s.eval(node));
-                        remove(tree, json_key(s.resolve(key)));
-                        return make_json(std::move(tree));
+                        auto view = json_document(s.eval(node)).view();
+                        update(view, json_key(s, key));
+                        return std::make_shared<const JsonValue>(std::move(view));
                     }
                 ));
             },
@@ -625,7 +853,7 @@ bind_json(py::module_& module) {
                         const auto input = s.eval(node);
                         auto incoming = json_from_value(s.resolve(other));
                         py::gil_scoped_release release;
-                        auto tree = json_tree(input);
+                        auto tree = json_document(input).copy();
                         std::vector<std::string_view> path;
                         merge(tree, incoming, conflict, path);
                         return make_json(std::move(tree));
@@ -690,12 +918,16 @@ bind_json(py::module_& module) {
                     Kind::json,
                     std::move(refs),
                     [node = self.node, values = std::move(frozen)](Session& s) {
-                        auto tree = json_tree(s.eval(node));
-                        if (!tree.is_array())
+                        auto view = json_document(s.eval(node)).view();
+                        if (!view.is_array())
                             throw Error(ErrorCode::type, "JSON append_array requires an array");
+                        std::vector<Json> items;
+                        items.reserve(py::len(values));
                         for (const auto item : py::reinterpret_borrow<py::tuple>(values))
-                            tree.push_back(json_from_value(s.resolve(item)));
-                        return make_json(std::move(tree));
+                            items.push_back(json_from_value(s.resolve(item)));
+                        const auto length = view.length() + items.size();
+                        view.add(length, std::move(items));
+                        return std::make_shared<const JsonValue>(std::move(view));
                     }
                 ));
             }
@@ -710,7 +942,9 @@ bind_json(py::module_& module) {
                     [node = self.node](Session& s) {
                         const auto input = s.eval(node);
                         py::gil_scoped_release release;
-                        return make_json(sorted_keys(json_tree(input)));
+                        auto tree = json_document(input).copy();
+                        sort_keys(tree);
+                        return make_json(std::move(tree));
                     }
                 ));
             }
@@ -724,7 +958,7 @@ bind_json(py::module_& module) {
                     {self.node},
                     [node = self.node, indent](Session& s) -> Value {
                         return std::make_shared<const JsonValue>(
-                            json_document(s.eval(node)).tree,
+                            json_document(s.eval(node)).contents,
                             std::nullopt,
                             indent
                         );
@@ -744,11 +978,11 @@ bind_json(py::module_& module) {
                         const auto input = s.eval(node);
                         py::gil_scoped_release release;
                         const auto& json = json_document(input);
-                        std::optional<std::string> compact;
+                        std::optional<Bytes> compact;
                         if (json.source)
-                            compact = minify_valid_json(*json.source);
+                            compact.emplace(minify_valid_json(json.source->view()));
                         return Value(
-                            std::make_shared<const JsonValue>(json.tree, std::move(compact))
+                            std::make_shared<const JsonValue>(json.contents, std::move(compact))
                         );
                     }
                 ));

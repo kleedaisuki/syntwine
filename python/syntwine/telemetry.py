@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Literal
+lazy from typing import Literal
 
 from ._syntwine_native import _telemetry as _native
 

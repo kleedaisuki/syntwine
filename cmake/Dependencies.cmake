@@ -3,14 +3,18 @@ include(FetchContent)
 set(BUILD_SHARED_LIBS OFF)
 set(BUILD_TESTING OFF)
 
-set(PCRE2_BUILD_TESTS OFF)
-set(PCRE2_BUILD_PCRE2GREP OFF)
-set(PCRE2_SUPPORT_JIT ON CACHE BOOL "JIT for tokenizer presegmentation" FORCE)
-set(PCRE2_SHOW_REPORT OFF)
 FetchContent_Declare(pcre2
-    # Tiktoken's pretokenizer uses Unicode 16 character properties.
+    # Only the Unicode 16 data tables are build inputs, not the regex engine.
+    SOURCE_SUBDIR data-only
     URL https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.47/pcre2-10.47.tar.gz
     URL_HASH SHA256=c08ae2388ef333e8403e670ad70c0a11f1eed021fd88308d7e02f596fcd9dc16
+    EXCLUDE_FROM_ALL)
+
+set(SIMDUTF_TESTS OFF)
+set(SIMDUTF_TOOLS OFF)
+FetchContent_Declare(simdutf
+    URL https://codeload.github.com/simdutf/simdutf/tar.gz/refs/tags/v9.5.1
+    URL_HASH SHA256=c04207d091ad016f2b770f54b27987b9180e4dc303e758b990e7573d28eefa0d
     EXCLUDE_FROM_ALL)
 
 foreach(feature IN ITEMS CATALOG DOCS HTML HTTP ICONV ICU MODULES PROGRAMS PYTHON READLINE TESTS XINCLUDE)
@@ -31,6 +35,18 @@ FetchContent_Declare(jsoncons
     URL https://codeload.github.com/danielaparker/jsoncons/tar.gz/refs/tags/v1.10.0
     URL_HASH SHA256=c829350a2eece662beb378143e2ab1c1cbb07d703687bf168626665a8a7d8bc1
     EXCLUDE_FROM_ALL)
+
+set(YYJSON_INSTALL OFF)
+foreach(feature IN ITEMS WRITER INCR_READER FILE UTILS NON_STANDARD FAST_FP_CONV)
+    set(YYJSON_DISABLE_${feature} ON)
+endforeach()
+# Limit only the fast reader's recursive projection; jsoncons handles deeper inputs.
+set(YYJSON_READER_DEPTH_LIMIT 64)
+FetchContent_Declare(yyjson
+    URL https://codeload.github.com/ibireme/yyjson/tar.gz/refs/tags/0.13.0
+    URL_HASH SHA256=34e0f62a2bc11ab20d601e8ca1cc2b2079503aa45119a19133d89d19b94a0fae
+    EXCLUDE_FROM_ALL)
+
 FetchContent_Declare(tomlplusplus
     URL https://codeload.github.com/marzer/tomlplusplus/tar.gz/refs/tags/v3.4.0
     URL_HASH SHA256=8517f65938a4faae9ccf8ebb36631a38c1cadfb5efa85d9a72e15b9e97d25155
@@ -41,7 +57,23 @@ FetchContent_Declare(sqlite_amalgamation
     URL_HASH SHA256=0a9c8e34352dad46006aa82836d5383bff9dc6bc9ce5a60553c05aa30e6ad1f9
     SOURCE_SUBDIR no-cmake
     EXCLUDE_FROM_ALL)
-FetchContent_MakeAvailable(pcre2 libxml2 cmark jsoncons tomlplusplus sqlite_amalgamation)
+FetchContent_MakeAvailable(pcre2 simdutf libxml2 cmark jsoncons yyjson tomlplusplus sqlite_amalgamation)
+
+# Keep the dispatched UTF-8 validator and the native-width Unicode transcoders.
+foreach(feature IN ITEMS ASCII BASE64 DETECT_ENCODING)
+    target_compile_definitions(simdutf PUBLIC SIMDUTF_FEATURE_${feature}=0)
+endforeach()
+
+# Keep the pinned source read-only and the generated header available to clangd.
+set(toml_prepare "${CMAKE_CURRENT_LIST_DIR}/prepare_toml.py")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${toml_prepare}" "${tomlplusplus_SOURCE_DIR}/toml.hpp")
+execute_process(
+    COMMAND "${Python_EXECUTABLE}" "${toml_prepare}"
+        "${tomlplusplus_SOURCE_DIR}/toml.hpp" "${tomlplusplus_BINARY_DIR}/compat/toml++/toml.hpp"
+    COMMAND_ERROR_IS_FATAL ANY)
+target_include_directories(tomlplusplus_tomlplusplus SYSTEM BEFORE INTERFACE
+    "$<BUILD_INTERFACE:${tomlplusplus_BINARY_DIR}/compat>")
 
 find_package(Threads REQUIRED)
 add_library(syntwine_sqlite STATIC "${sqlite_amalgamation_SOURCE_DIR}/sqlite3.c")
@@ -87,8 +119,10 @@ else()
 endif()
 
 install(FILES "${pcre2_SOURCE_DIR}/LICENCE.md" DESTINATION syntwine/licenses RENAME pcre2.txt)
+install(FILES "${simdutf_SOURCE_DIR}/LICENSE-MIT" DESTINATION syntwine/licenses RENAME simdutf.txt)
 install(FILES "${libxml2_SOURCE_DIR}/Copyright" DESTINATION syntwine/licenses RENAME libxml2.txt)
 install(FILES "${cmark_SOURCE_DIR}/COPYING" DESTINATION syntwine/licenses RENAME cmark.txt)
 install(FILES "${jsoncons_SOURCE_DIR}/LICENSE" DESTINATION syntwine/licenses RENAME jsoncons.txt)
+install(FILES "${yyjson_SOURCE_DIR}/LICENSE" DESTINATION syntwine/licenses RENAME yyjson.txt)
 install(FILES "${tomlplusplus_SOURCE_DIR}/LICENSE" DESTINATION syntwine/licenses RENAME tomlplusplus.txt)
 install(FILES "${CMAKE_CURRENT_LIST_DIR}/licenses/pybind11.txt" DESTINATION syntwine/licenses)

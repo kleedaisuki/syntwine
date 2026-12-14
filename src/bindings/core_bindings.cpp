@@ -1,8 +1,12 @@
 #include "syntwine/detail/core/core.hpp"
 
+#include "syntwine/detail/bindings/dispatch.hpp"
 #include "syntwine/detail/core/budget.hpp"
+#include "syntwine/detail/core/document.hpp"
 #include "syntwine/detail/core/evaluation_stop.hpp"
+#include "syntwine/detail/core/program.hpp"
 #include "syntwine/detail/formats/markdown.hpp"
+#include "syntwine/detail/platform/reader.hpp"
 #include "syntwine/detail/platform/writer.hpp"
 #include "syntwine/detail/telemetry/telemetry.hpp"
 
@@ -11,16 +15,10 @@
 
 #include <algorithm>
 #include <array>
-#include <cerrno>
-#include <fstream>
-#include <ios>
-#include <iterator>
 #include <map>
-#include <system_error>
 #include <utility>
 
 namespace syntwine {
-using namespace pybind11::literals;
 using namespace pybind11::literals;
 
 namespace {
@@ -41,16 +39,230 @@ struct Registry {
     std::unordered_map<PyObject*, std::shared_ptr<const Extension>> extensions;
 };
 
-class Generated {
-public:
+struct NativeOutput {
     Value value;
     Bytes bytes;
+};
+
+struct JoinedOutput {
+    py::bytes bytes;
+    bool text;
+};
+
+using Output = std::variant<JoinedOutput, NativeOutput>;
+
+std::string_view
+output_bytes(const Output& output) {
+    if (const auto* native = std::get_if<NativeOutput>(&output))
+        return native->bytes.view();
+    const auto& bytes = std::get<JoinedOutput>(output).bytes;
+    return {
+        PyBytes_AS_STRING(bytes.ptr()),
+        static_cast<std::size_t>(PyBytes_GET_SIZE(bytes.ptr()))
+    };
+}
+
+py::bytes
+pack(const Bytes& bytes) {
+    std::unique_ptr<PyBytesWriter, decltype(&PyBytesWriter_Discard)> writer(
+        PyBytesWriter_Create(static_cast<Py_ssize_t>(bytes.size())),
+        PyBytesWriter_Discard
+    );
+    if (!writer)
+        throw py::error_already_set();
+    const std::span output{static_cast<char*>(PyBytesWriter_GetData(writer.get())), bytes.size()};
+    if (output.size() >= 16384) {
+        py::gil_scoped_release release;
+        bytes.copy_to(output);
+    } else {
+        bytes.copy_to(output);
+    }
+    auto* result = PyBytesWriter_Finish(writer.release());
+    if (!result)
+        throw py::error_already_set();
+    return py::reinterpret_steal<py::bytes>(result);
+}
+
+Output
+materialize(Value value, const Bytes& bytes) {
+    // At a byte/text terminal the final allocation can be Python's own immutable
+    // bytes object. A format, in contrast, must keep its native value as well.
+    const bool text = std::holds_alternative<Utf8>(value);
+    if (bytes.segmented() && (text || std::holds_alternative<Bytes>(value)))
+        return JoinedOutput{pack(bytes), text};
+    (void)bytes.view();
+    return NativeOutput{std::move(value), bytes};
+}
+
+class Generated {
+public:
+    Output output;
     Usage usage;
-    std::vector<std::string> sources;
-    py::object trace;
+    std::vector<std::string> sources = {};
+    telemetry::TraceView trace = {};
+    PyObject* usage_view = nullptr;
+
+    py::bytes
+    bytes() const {
+        if (const auto* joined = std::get_if<JoinedOutput>(&output))
+            return joined->bytes;
+        return std::get<NativeOutput>(output).bytes.to_bytes();
+    }
+
+    py::object
+    value() const {
+        if (const auto* native = std::get_if<NativeOutput>(&output))
+            return to_python(native->value);
+        const auto& joined = std::get<JoinedOutput>(output);
+        if (joined.text)
+            return py::str(output_bytes(output));
+        return joined.bytes;
+    }
+
+    py::str
+    text() const {
+        if (!usage.characters)
+            throw Error(ErrorCode::decode, "artifact is not valid UTF-8");
+        return py::str(output_bytes(output));
+    }
+
+    py::object
+    usage_object(py::handle owner, py::handle cls) {
+        return binding::Member<Usage>::get(owner, usage, usage_view, cls);
+    }
 };
 
 thread_local Session* active_session = nullptr;
+
+struct Generate : binding::Method {
+    binding::Receivers<Source, Document, Text, Literal, MD, JSON, TOML, XML> source{*this};
+    py::handle result = type<Generated>();
+    py::handle budget_type = type<Budget>();
+    py::handle options_type = type<BuildOptions>();
+    py::handle config_type = retain(telemetry::config_type());
+    py::handle telemetry_key = keyword("telemetry");
+    const telemetry::Controls& settings;
+
+    explicit Generate(py::handle owner)
+        : settings(telemetry::controls(retain(owner))) {}
+
+    struct Request {
+        const Budget* budget = nullptr;
+        const BuildOptions* options = nullptr;
+        py::handle config, tokenizer, context;
+
+        bool
+        admits(const Program& program) const noexcept {
+            if (options
+                && (program.visits > options->max_nodes || program.depth > options->max_depth))
+                return false;
+            return !budget || program.fits(*budget);
+        }
+
+        bool
+        read(PyObject* const* args, PyObject* names, const Generate& entry) {
+            for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(names); ++i) {
+                auto* key = PyTuple_GET_ITEM(names, i);
+                if (!PyUnicode_CheckExact(key))
+                    return false;
+                py::handle value(args[i]);
+                if (PyUnicode_EqualToUTF8(key, "telemetry"))
+                    config = value;
+                else if (PyUnicode_EqualToUTF8(key, "budget")) {
+                    budget = binding::exact<Budget>(value.ptr(), entry.budget_type);
+                    if (!budget && !value.is_none())
+                        return false;
+                } else if (PyUnicode_EqualToUTF8(key, "options")) {
+                    options = binding::exact<BuildOptions>(value.ptr(), entry.options_type);
+                    if (!options && !value.is_none())
+                        return false;
+                } else if (PyUnicode_EqualToUTF8(key, "tokenizer")) {
+                    if (value.is_none())
+                        continue;
+                    if (!PyUnicode_CheckExact(value.ptr()) || !PyUnicode_IS_ASCII(value.ptr()))
+                        return false;
+                    tokenizer = value;
+                } else if (PyUnicode_EqualToUTF8(key, "context"))
+                    context = value;
+                else {
+                    if (!PyUnicode_IS_ASCII(key))
+                        (void)python_utf8(key);
+                    return false;
+                }
+            }
+            return true;
+        }
+    };
+
+    PyObject* evaluate(const Source&, const Request&) const;
+
+    template <bool constrained>
+    PyObject*
+    run(const Source& self, const Request& request) const {
+        if (!telemetry::disabled(settings, request.config, config_type)) [[unlikely]]
+            return evaluate(self, request);
+        const auto& root = *self.node;
+        const auto& code =
+            root.program ? *root.program : lower(root, constrained && request.tokenizer);
+        if (!code.visits || (constrained && !request.admits(code))) [[unlikely]]
+            return evaluate(self, request);
+        LinearSession session(code);
+        auto output = session.run();
+        Usage usage{code.characters, code.bytes, {}};
+        if (constrained && request.tokenizer) {
+            const auto encoding = python_utf8(request.tokenizer);
+            const std::string_view text{PyBytes_AS_STRING(output.ptr()), code.bytes};
+            try {
+                py::gil_scoped_release release;
+                usage.tokens = token_count(text, encoding);
+            } catch (const std::exception&) {
+                // Preserve node diagnostics and the configured budget order.
+                return evaluate(self, request);
+            }
+        }
+        return binding::Inline<Generated>::create(
+            result,
+            JoinedOutput{std::move(output), root.kind == Kind::text},
+            usage
+        );
+    }
+
+    static PyObject*
+    receiver(PyObject* const* args, Py_ssize_t count, PyObject* names) noexcept {
+        if (count) [[likely]]
+            return args[0];
+        if (names)
+            for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(names); ++i)
+                if (PyUnicode_EqualToUTF8(PyTuple_GET_ITEM(names, i), "self"))
+                    return args[i];
+        return nullptr;
+    }
+
+    PyObject*
+    invoke(PyObject* const* args, Py_ssize_t count, PyObject* names) const {
+        auto* object = receiver(args, count, names);
+        if (!object)
+            return nullptr;
+        const auto* self = source(object);
+        if (!self && binding::uninitialized(object, source.base())) [[unlikely]]
+            throw py::type_error("Source.__init__ must run before generate()");
+        if (count != 1 || active_session || !self || !self->node) [[unlikely]]
+            return nullptr;
+        if (!names) [[likely]]
+            return run<false>(*self, {});
+        if (PyTuple_GET_SIZE(names) == 1 && PyTuple_GET_ITEM(names, 0) == telemetry_key.ptr())
+            return run<false>(*self, Request{.config = args[1]});
+        return named(*self, args + 1, names);
+    }
+
+    Py_NO_INLINE PyObject*
+    named(const Source& self, PyObject* const* args, PyObject* names) const {
+        Request request;
+        if (!request.read(args, names, *this))
+            return nullptr;
+        return run<true>(self, request);
+    }
+};
 
 py::module_
 native_module() {
@@ -100,6 +312,44 @@ path_display(std::string path) {
     return py::cast<std::string>(raw);
 }
 
+Bytes
+read_source(const std::filesystem::path& path) {
+    std::optional<InputFile> file;
+    std::size_t hint;
+    {
+        py::gil_scoped_release release;
+        file.emplace(path);
+        hint = file->size_hint();
+    }
+    // A one-byte margin probes for growth without resizing on an exact fit.
+    // Unknown-size sources (pipes, procfs) take the same fill-and-grow path.
+    auto size = static_cast<Py_ssize_t>(hint ? hint + 1 : 16384);
+    std::unique_ptr<PyBytesWriter, decltype(&PyBytesWriter_Discard)> writer(
+        PyBytesWriter_Create(size),
+        PyBytesWriter_Discard
+    );
+    if (!writer)
+        throw py::error_already_set();
+    std::size_t used = 0;
+    std::optional<std::size_t> characters;
+    while (file) {
+        auto* data = static_cast<char*>(PyBytesWriter_GetData(writer.get()));
+        auto capacity = static_cast<std::size_t>(PyBytesWriter_GetSize(writer.get()));
+        {
+            py::gil_scoped_release release;
+            used += file->read({data + used, capacity - used}, characters);
+            if (used < capacity)
+                file.reset();
+        }
+        if (file && PyBytesWriter_Grow(writer.get(), std::max<Py_ssize_t>(used / 2, 16384)) < 0)
+            throw py::error_already_set();
+    }
+    auto* bytes = PyBytesWriter_FinishWithSize(writer.release(), static_cast<Py_ssize_t>(used));
+    if (!bytes)
+        throw py::error_already_set();
+    return Bytes::from_python_bytes(py::reinterpret_steal<py::bytes>(bytes), characters);
+}
+
 NodePtr
 file_node(std::filesystem::path path) {
     auto raw = path_bytes(path);
@@ -110,40 +360,35 @@ file_node(std::filesystem::path path) {
         {},
         [path = std::move(path), source_id, raw = std::move(raw)](Session& session) {
             session.record_source(raw);
-            std::string content;
-            {
-                py::gil_scoped_release release;
-                std::ifstream stream(path, std::ios::binary);
-                auto fail = [&](std::string_view action, int error) {
-                    auto detail = error ? std::error_code(error, std::generic_category()).message()
-                                        : "I/O error";
-                    throw Error(
-                        ErrorCode::source,
-                        "cannot " + std::string(action) + " source " + source_id + ": " + detail,
-                        source_id
-                    );
-                };
-                if (!stream)
-                    fail("open", errno);
-                std::error_code ignored;
-                auto length = std::filesystem::file_size(path, ignored);
-                if (!ignored && length <= content.max_size())
-                    content.reserve(static_cast<std::size_t>(length));
-                char buffer[16384];
-                while (stream) {
-                    stream.read(buffer, static_cast<std::streamsize>(sizeof buffer));
-                    content.append(buffer, static_cast<std::size_t>(stream.gcount()));
-                }
-                if (stream.bad() || !stream.eof())
-                    fail("read", errno);
+            try {
+                return read_source(path);
+            } catch (const SourceReadError& error) {
+                throw Error(
+                    ErrorCode::source,
+                    std::string("cannot ")
+                        + error.action
+                        + " source "
+                        + source_id
+                        + ": "
+                        + error.code().message(),
+                    source_id
+                );
             }
-            return Bytes(std::move(content));
         },
         true,
         {},
         source_id,
         "source.read"
     );
+}
+
+Value
+interpret(const Bytes& bytes, Kind kind, const std::string& encoding, const Session& session) {
+    if (kind != Kind::text)
+        return parse(kind, bytes);
+    if (encoding != "utf-8" && encoding != "UTF-8")
+        return from_python(bytes.to_bytes().attr("decode")(encoding, "strict"), kind);
+    return parse(kind, session.custom_tokenizer() ? Bytes(std::string(bytes.view())) : bytes);
 }
 
 NodePtr
@@ -166,15 +411,7 @@ cast_node(const Source& source, Kind kind, std::string encoding = "utf-8") {
                 if (auto text = std::get_if<Utf8>(&value))
                     return Bytes(*text);
             }
-            std::string materialized;
-            const auto bytes = [&]() -> std::string_view {
-                if (const auto* content = std::get_if<Bytes>(&value))
-                    return content->data();
-                if (const auto* content = std::get_if<Utf8>(&value))
-                    return content->data();
-                materialized = serialize(value);
-                return materialized;
-            }();
+            const auto bytes = session.serialize_bytes(value);
             const auto* node = session.active();
             telemetry::Span span(
                 session.trace(),
@@ -186,12 +423,7 @@ cast_node(const Source& source, Kind kind, std::string encoding = "utf-8") {
             );
             span.input_bytes(bytes.size());
             try {
-                auto result = kind == Kind::text && encoding != "utf-8" && encoding != "UTF-8"
-                                  ? from_python(
-                                        py::bytes(bytes).attr("decode")(encoding, "strict"),
-                                        Kind::text
-                                    )
-                                  : parse(kind, bytes);
+                auto result = interpret(bytes, kind, encoding, session);
                 span.output_bytes(size_bytes(result));
                 return result;
             } catch (const py::error_already_set& cause) {
@@ -212,6 +444,8 @@ cast_node(const Source& source, Kind kind, std::string encoding = "utf-8") {
 
 Kind
 nominal_kind(py::handle type) {
+    if (type.ptr() == reinterpret_cast<PyObject*>(&PyBaseObject_Type))
+        return Kind::any;
     if (type.is(py::type::of<Literal>())
         || type.ptr() == reinterpret_cast<PyObject*>(&PyBytes_Type))
         return Kind::literal;
@@ -304,14 +538,14 @@ wrap_extension(NodePtr node) {
 py::object
 extension_call(
     const py::object& callback,
-    const py::tuple& args,
+    py::handle argument,
     std::string_view name,
     ErrorCode code
 ) {
     try {
         if (active_session)
-            return active_session->call(callback, args, py::dict(), name);
-        return callback(*args);
+            return active_session->call_one(callback, argument, name);
+        return callback(argument);
     } catch (Error& failure) {
         failure.code = code;
         throw;
@@ -338,7 +572,7 @@ public:
     serialize() const override {
         auto bytes = extension_call(
             definition_->serialize,
-            py::make_tuple(value_),
+            value_,
             "format.serialize",
             ErrorCode::serialization
         );
@@ -365,12 +599,7 @@ extension_value(const std::shared_ptr<const Extension>& ext, py::object value) {
             "extension parsers and operations must return ordinary values"
         );
     if (!ext->validate.is_none()) {
-        auto valid = extension_call(
-            ext->validate,
-            py::make_tuple(value),
-            "format.validate",
-            ErrorCode::parse
-        );
+        auto valid = extension_call(ext->validate, value, "format.validate", ErrorCode::parse);
         if (!valid.is_none() && !PyObject_IsTrue(valid.ptr()))
             throw Error(ErrorCode::parse, "format validation failed");
         if (PyErr_Occurred())
@@ -387,13 +616,9 @@ as_format(const Source& source, py::handle cls) {
         Kind::extension,
         {source.node},
         [dep = source.node, ext](Session& session) {
-            auto payload = serialize(session.eval(dep));
-            auto val = extension_call(
-                ext->parse,
-                py::make_tuple(py::bytes(payload)),
-                "format.parse",
-                ErrorCode::parse
-            );
+            const auto payload = session.serialize_bytes(session.eval(dep));
+            auto val =
+                extension_call(ext->parse, payload.to_bytes(), "format.parse", ErrorCode::parse);
             return extension_value(ext, std::move(val));
         },
         true,
@@ -490,13 +715,8 @@ declare_operation(
 py::object
 apply(const Source& source, py::handle op, const py::tuple& args, const py::dict& kwargs) {
     auto operation = resolve_operation(source.node->kind, op, source.node.get());
-    auto captured_args = py::reinterpret_borrow<py::tuple>(snapshot(args));
-    auto captured_kwargs = py::reinterpret_borrow<py::dict>(snapshot(kwargs));
     auto deps = std::vector<NodePtr>{source.node};
-    auto positional = dependencies(captured_args);
-    auto keyword = dependencies(captured_kwargs);
-    deps.insert(deps.end(), positional.begin(), positional.end());
-    deps.insert(deps.end(), keyword.begin(), keyword.end());
+    auto arguments = Arguments::capture(args, kwargs, deps);
 
     auto name = operation.name;
     auto output = operation.output;
@@ -511,17 +731,9 @@ apply(const Source& source, py::handle op, const py::tuple& args, const py::dict
         std::move(name),
         output,
         std::move(deps),
-        [parent = source.node, op = std::move(operation), captured_args, captured_kwargs](
+        [parent = source.node, op = std::move(operation), arguments = std::move(arguments)](
             Session& session
-        ) {
-            return invoke_operation(
-                session,
-                op,
-                session.eval(parent),
-                captured_args,
-                captured_kwargs
-            );
-        },
+        ) { return invoke_operation(session, op, session.eval(parent), arguments); },
         pure,
         std::move(metadata),
         source.node->source_id
@@ -535,6 +747,12 @@ require_callable(py::handle fn) {
         throw Error(ErrorCode::type, "expected a callable");
 }
 
+bool
+source_result(py::handle value) {
+    auto* p = value.ptr();
+    return !PyUnicode_CheckExact(p) && !PyBytes_CheckExact(p) && py::isinstance<Source>(value);
+}
+
 py::object
 transform(const Source& source, py::object fn, std::string name, bool pure) {
     require_callable(fn);
@@ -543,15 +761,16 @@ transform(const Source& source, py::object fn, std::string name, bool pure) {
         Kind::any,
         {source.node},
         [parent = source.node, fn, name](Session& session) -> Value {
-            auto result =
-                session.call(fn, py::make_tuple(to_python(session.eval(parent))), py::dict());
-            const bool is_source = py::isinstance<Source>(result);
+            auto result = session.call_one(fn, to_python(session.eval(parent)));
             if (name == "dynamic.bind") {
-                if (!is_source)
+                if (const auto* text =
+                        binding::exact<Text>(result.ptr(), py::type::handle_of<Text>()))
+                    return session.eval(text->node);
+                if (!source_result(result))
                     throw Error(ErrorCode::operation, "bind callback must return a Source");
                 return session.eval(py::cast<const Source&>(result).node);
             }
-            if (is_source)
+            if (source_result(result))
                 throw Error(
                     ErrorCode::operation,
                     "map callback must return an ordinary value; use bind for Source"
@@ -574,7 +793,7 @@ observe(const Source& source, py::object fn, std::optional<std::string> failure)
         {source.node},
         [parent = source.node, fn, failure](Session& session) -> Value {
             auto value = session.eval(parent);
-            auto result = session.call(fn, py::make_tuple(to_python(value)), py::dict());
+            auto result = session.call_one(fn, to_python(value));
             if (failure) {
                 if (py::isinstance<Source>(result))
                     throw Error(
@@ -626,23 +845,10 @@ inspect(const Source& source) {
     return py::dict("root"_a = source.node->id, "nodes"_a = nodes);
 }
 
-py::object
-trace_view(telemetry::Trace& trace) noexcept {
-    try {
-        return trace.view();
-    } catch (...) {
-        // Diagnostic projection cannot replace the build result.
-        PyErr_Clear();
-        return py::none();
-    }
-}
-
 void
 finish_failure(telemetry::Trace* trace, Error& error) noexcept {
-    if (!trace)
-        return;
-    trace->finish(kind_name_for_error(error.code));
-    error.trace = trace_view(*trace);
+    if (trace)
+        error.trace = trace->finish(kind_name_for_error(error.code)).get();
 }
 
 Generated
@@ -662,11 +868,6 @@ generate(
         );
     auto trace =
         telemetry::start(config, source.node->id, source.node->source_id, source.node->name);
-    if (context.is_none()) {
-        context = py::reinterpret_steal<py::object>(PyDictProxy_New(py::dict().ptr()));
-        if (!context)
-            throw py::error_already_set();
-    }
     Session session(
         options.value_or(BuildOptions{}),
         std::move(context),
@@ -701,35 +902,34 @@ generate(
                 throw std::move(limit.error);
             }
         }
-        auto bytes = [&] {
+        auto [bytes, output] = [&] {
             auto span = stage("output.serialize");
-            auto result = [&] {
-                if (const auto* content = std::get_if<Bytes>(&value))
-                    return *content;
-                if (const auto* content = std::get_if<Utf8>(&value))
-                    return Bytes(*content);
-                return Bytes(serialize(value));
-            }();
-            span.output_bytes(result.data().size());
-            return result;
+            auto storage = session.serialize_bytes(value);
+            std::optional<Output> result;
+            // A small shared graph can describe more bytes than fit in memory.
+            // The logical size alone settles a failing byte cap.
+            if (!budget
+                || !budget->bytes
+                || storage.size() <= *budget->bytes
+                || !storage.segmented())
+                result.emplace(materialize(std::move(value), storage));
+            span.output_bytes(storage.size());
+            return std::pair{std::move(storage), std::move(result)};
         }();
-        const Usage usage = session.validate_budget(bytes, budget.value_or(Budget{}), true);
+        const auto data = output ? std::optional(output_bytes(*output)) : std::nullopt;
+        const Usage usage = session.validate_budget(bytes, budget.value_or(Budget{}), data);
         if (write_to) {
             auto span = stage("write");
             try {
                 py::gil_scoped_release release;
-                atomic_write(*write_to, bytes.data());
+                atomic_write(*write_to, *data);
             } catch (const std::exception& cause) {
                 span.fail("SourceError");
                 throw Error(ErrorCode::source, cause.what(), path_display(path_bytes(*write_to)));
             }
         }
-        py::object view = py::none();
-        if (trace) {
-            trace->finish({}, bytes.data());
-            view = trace_view(*trace);
-        }
-        return {std::move(value), std::move(bytes), usage, session.sources(), std::move(view)};
+        auto view = trace ? trace->finish({}, data) : telemetry::TraceView{};
+        return {std::move(*output), usage, session.sources(), std::move(view)};
     } catch (Error& error) {
         session.annotate(error, source.node);
         finish_failure(trace.get(), error);
@@ -746,6 +946,25 @@ generate(
         finish_failure(trace.get(), error);
         throw error;
     }
+}
+
+PyObject*
+Generate::evaluate(const Source& self, const Request& request) const {
+    auto optional = []<class T>(const T* value) {
+        return value ? std::optional<T>(*value) : std::nullopt;
+    };
+    auto object = [](py::handle arg) -> py::object {
+        return arg ? py::reinterpret_borrow<py::object>(arg) : py::none();
+    };
+    auto artifact = generate(
+        self,
+        object(request.context),
+        optional(request.budget),
+        object(request.tokenizer),
+        optional(request.options),
+        object(request.config)
+    );
+    return binding::Inline<Generated>::create(result, std::move(artifact));
 }
 
 } // namespace
@@ -784,11 +1003,12 @@ invoke_operation(
     Session& session,
     const Operation& op,
     const Value& value,
-    const py::tuple& args,
-    const py::dict& kwargs
+    const Arguments& arguments
 ) {
     auto py_value = to_python(value);
     const bool valid = [&] {
+        if (op.input_type.ptr() == reinterpret_cast<PyObject*>(&PyBaseObject_Type))
+            return true;
         if (!source_type(op.input_type))
             return is_instance(py_value, op.input_type);
         if (op.input == Kind::any)
@@ -808,21 +1028,26 @@ invoke_operation(
     if (!valid)
         throw Error(ErrorCode::type, "invalid input value for operation " + op.name);
 
-    auto resolved_args = py::reinterpret_borrow<py::tuple>(to_python(session.resolve(args)));
-    auto resolved_kwargs = py::reinterpret_borrow<py::dict>(to_python(session.resolve(kwargs)));
-    py::tuple positional(py::len(resolved_args) + 1);
-    positional[0] = std::move(py_value);
-    for (std::size_t i = 0; i < py::len(resolved_args); ++i)
-        positional[i + 1] = resolved_args[i];
-    auto output = session.call(op.function, positional, resolved_kwargs, op.name);
-    if (py::isinstance<Source>(output))
+    auto output = [&] {
+        if (arguments.positional.empty() && arguments.keywords.empty())
+            return session.call_one(op.function, py_value, op.name);
+        const auto [args, kwargs] = arguments.resolve(session);
+        py::tuple positional(args.size() + 1);
+        positional[0] = std::move(py_value);
+        for (std::size_t i = 0; i < args.size(); ++i)
+            positional[i + 1] = args[i];
+        return session.call(op.function, positional, kwargs, op.name);
+    }();
+    if (source_result(output))
         throw Error(
             ErrorCode::operation,
             "pipe callback must return an ordinary value; use bind for Source"
         );
     if (op.output == Kind::extension)
         return extension_value(get_extension(op.output_type), std::move(output));
-    if (!source_type(op.output_type) && !is_instance(output, op.output_type))
+    if (op.output_type.ptr() != reinterpret_cast<PyObject*>(&PyBaseObject_Type)
+        && !source_type(op.output_type)
+        && !is_instance(output, op.output_type))
         throw Error(ErrorCode::operation, "operation " + op.name + " returned the wrong type");
     try {
         return from_python(output, op.output);
@@ -1051,29 +1276,25 @@ bind_operations(py::module_& module) {
 
 void
 bind_results(py::module_& module) {
-    py::class_<Generated>(module, "Generated")
-        .def_property_readonly(
-            "bytes",
-            [](const Generated& result) { return py::bytes(result.bytes.data()); }
-        )
-        .def_property_readonly(
-            "text",
-            [](const Generated& result) {
-                if (!result.usage.characters)
-                    throw Error(ErrorCode::decode, "artifact is not valid UTF-8");
-                return py::str(result.bytes.data());
-            }
-        )
-        .def_property_readonly(
-            "value",
-            [](const Generated& result) { return to_python(result.value); }
-        )
+    const auto sources = [](const Generated& result) { return source_paths(result.sources); };
+    const auto trace = [](Generated& result) { return result.trace.get(); };
+    py::class_<Generated> generated(
+        module,
+        "Generated",
+        py::custom_type_setup(binding::Inline<Generated>::setup)
+    );
+    generated.def_property_readonly("bytes", &Generated::bytes)
+        .def_property_readonly("text", &Generated::text)
+        .def_property_readonly("value", &Generated::value)
         .def_readonly("usage", &Generated::usage)
-        .def_property_readonly(
-            "sources",
-            [](const Generated& result) { return source_paths(result.sources); }
-        )
-        .def_readonly("trace", &Generated::trace);
+        .def_property_readonly("sources", sources)
+        .def_property_readonly("trace", trace);
+    binding::property<Generated, &Generated::bytes>(generated, "bytes");
+    binding::property<Generated, &Generated::text>(generated, "text");
+    binding::property<Generated, &Generated::value>(generated, "value");
+    binding::property<Generated, &Generated::usage_object, Usage>(generated, "usage");
+    binding::property<Generated, sources>(generated, "sources");
+    binding::property<Generated, trace>(generated, "trace");
 
     py::class_<BuildOptions>(module, "BuildOptions")
         .def(
@@ -1126,9 +1347,11 @@ bind_source(py::module_& module) {
                     Kind::any,
                     {},
                     [fn](Session& session) {
-                        auto value =
-                            session.call(fn, py::make_tuple(session.context()), py::dict());
-                        if (py::isinstance<Source>(value))
+                        auto value = session.call_one(fn, session.context());
+                        if (const auto* text =
+                                binding::exact<Text>(value.ptr(), py::type::handle_of<Text>()))
+                            return session.eval(text->node);
+                        if (source_result(value))
                             return session.eval(py::cast<const Source&>(value).node);
                         return from_python(value);
                     },
@@ -1335,6 +1558,11 @@ bind_core(py::module_& module) {
 
 void
 bind_source_aliases(py::module_& module) {
+    binding::install<Generate>(
+        module.attr("Source"),
+        "generate",
+        py::handle(module.attr("_telemetry").attr("_state"))
+    );
     // pybind11 resolves inherited descriptors while creating derived methods, so add
     // these descriptors only after the native formats have their own from_value methods.
     auto classmethod = py::module_::import("builtins").attr("classmethod");
@@ -1345,6 +1573,8 @@ bind_source_aliases(py::module_& module) {
     }));
     for (auto name : {"Source", "Generated", "Operation"})
         module.attr(name).attr("__class_getitem__") = parameterize;
+    binding::specialize<Generated>(module.attr("Generated"), "bytes");
+    binding::specialize<Document>(module.attr("Document"), "generate");
 }
 
 } // namespace syntwine

@@ -1,11 +1,13 @@
 #include "syntwine/detail/formats/toml.hpp"
 #include "syntwine/detail/formats/json.hpp"
+#include "syntwine/detail/formats/toml_catalog.hpp"
 #include "syntwine/detail/platform/utf8.hpp"
 
 #include <toml++/toml.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <mutex>
 #include <sstream>
 
 namespace syntwine {
@@ -133,36 +135,6 @@ ensure_table(toml::table& root, const Path& path, bool create) {
     return tab;
 }
 
-struct TomlSource {
-    TomlSource(toml::table data, std::string text)
-        : tree(std::move(data)),
-          source(std::move(text)) {}
-
-    toml::table tree;
-    std::string source;
-};
-
-using TomlPtr = std::shared_ptr<const TomlSource>;
-
-TomlPtr
-read_source(std::string_view text) {
-    try {
-        return std::make_shared<const TomlSource>(toml::parse(text), std::string(text));
-    } catch (const toml::parse_error& e) {
-        throw Error(ErrorCode::parse, std::string(e.description()), position(e.source().begin));
-    }
-}
-
-TomlPtr
-canonical_source(const toml::table& table) {
-    auto encoded = format_table(table);
-    try {
-        return read_source(encoded);
-    } catch (const Error& error) {
-        throw Error(ErrorCode::serialization, error.what(), error.location);
-    }
-}
-
 std::vector<std::string_view>
 comments(std::string_view text) {
     std::vector<std::string_view> result;
@@ -207,6 +179,7 @@ struct Edit {
 struct Header {
     toml::source_region location;
     Path path;
+    std::size_t pre_start, pre_end;
 };
 
 bool
@@ -218,14 +191,38 @@ class Layout {
 public:
     explicit Layout(std::string_view text, const toml::table& tree)
         : text_(text),
-          starts_{0} {
+          starts_{0},
+          root_(&tree) {
         for (std::size_t i = 0; i < text_.size(); ++i)
             if (text_[i] == '\n')
                 starts_.push_back(i + 1);
-        collect_headers(tree, {});
+        Path path;
+        collect_headers(tree, path);
         std::ranges::sort(headers_, [](const Header& a, const Header& b) {
             return a.location.begin < b.location.begin;
         });
+        preorder_.resize(headers_.size());
+        for (std::size_t i = 0; i < headers_.size(); ++i)
+            preorder_[headers_[i].pre_start] = i;
+    }
+
+    std::vector<std::size_t>
+    sections(const toml::table& table, const Path& scope) const {
+        // A subtree is contiguous in tree order, but its headers may be
+        // interleaved with unrelated tables in the source.
+        auto same =
+            std::ranges::equal_range(headers_, table.source().begin, {}, [](const Header& h) {
+                return h.location.begin;
+            });
+        auto it = std::ranges::find(same, scope, &Header::path);
+        if (it == same.end())
+            return {};
+        std::vector<std::size_t> ids(
+            preorder_.begin() + it->pre_start,
+            preorder_.begin() + it->pre_end
+        );
+        std::ranges::sort(ids);
+        return ids;
     }
 
     const std::vector<Header>&
@@ -395,30 +392,108 @@ public:
 
 private:
     void
-    collect_headers(const toml::table& tree, const Path& path) {
-        if (path.empty())
-            root_ = &tree;
-        if (header(tree))
-            headers_.push_back({tree.source(), path});
+    collect_headers(const toml::table& tree, Path& path) {
         if (tree.is_inline())
             return;
+        const auto first = headers_.size();
+        const bool explicit_table = header(tree);
+        if (explicit_table)
+            headers_.push_back({tree.source(), path, first, 0});
         for (const auto& [key, value] : tree) {
-            auto child_path = path;
-            child_path.emplace_back(key.str());
+            if (!value.is_table() && !value.is_array())
+                continue;
+            path.emplace_back(key.str());
             if (const auto* table = value.as_table())
-                collect_headers(*table, child_path);
+                collect_headers(*table, path);
             else if (const auto* array = value.as_array(); array && array_of_tables(*array))
                 for (const auto& entry : *array)
                     if (const auto* entry_table = entry.as_table())
-                        collect_headers(*entry_table, child_path);
+                        collect_headers(*entry_table, path);
+            path.pop_back();
         }
+        if (explicit_table)
+            headers_[first].pre_end = headers_.size();
     }
 
     std::string_view text_;
     std::vector<std::size_t> starts_;
-    const toml::table* root_ = nullptr;
+    const toml::table* root_;
     std::vector<Header> headers_;
+    std::vector<std::size_t> preorder_;
 };
+
+toml::table
+parse_tree(std::string_view input) {
+    try {
+        return toml::parse(input);
+    } catch (const toml::parse_error& e) {
+        throw Error(ErrorCode::parse, std::string(e.description()), position(e.source().begin));
+    }
+}
+
+using Projection = std::optional<TomlCatalog::Section>;
+
+struct TomlSource {
+    TomlSource(toml::table tree, Bytes text)
+        : source(std::move(text)),
+          tree_(std::move(tree)) {}
+
+    TomlSource(TomlCatalog catalog, Bytes text)
+        : source(std::move(text)),
+          catalog_(std::move(catalog)) {}
+
+    Bytes source;
+
+    Projection
+    section(const Path& path) const {
+        return catalog_ && path.size() == 1 ? catalog_->section(path.front()) : std::nullopt;
+    }
+
+    const toml::table&
+    tree() const {
+        // Catalogs already validated every field. Only edits and typed
+        // access need toml++'s nodes, conversions and source locations.
+        if (catalog_)
+            std::call_once(tree_once_, [&] { tree_ = parse_tree(source.view()); });
+        return tree_;
+    }
+
+    const Layout&
+    views() const {
+        std::call_once(once_, [&] { views_ = std::make_unique<Layout>(source.view(), tree()); });
+        return *views_;
+    }
+
+private:
+    std::optional<TomlCatalog> catalog_;
+    mutable toml::table tree_;
+    mutable std::once_flag tree_once_;
+    mutable std::once_flag once_;
+    mutable std::unique_ptr<const Layout> views_;
+};
+
+using TomlPtr = std::shared_ptr<const TomlSource>;
+
+TomlPtr
+read_source(const Bytes& text) {
+    return std::make_shared<const TomlSource>(parse_tree(text.view()), text);
+}
+
+TomlPtr
+read_input(const Bytes& text) {
+    if (auto catalog = TomlCatalog::read(text.view()); catalog && text.characters())
+        return std::make_shared<const TomlSource>(std::move(*catalog), text);
+    return read_source(text);
+}
+
+TomlPtr
+canonical_source(const toml::table& table) {
+    try {
+        return read_source(Bytes(format_table(table)));
+    } catch (const Error& error) {
+        throw Error(ErrorCode::serialization, error.what(), error.location);
+    }
+}
 
 void
 plan_remove(const Layout& layout, const toml::node& value, std::vector<Edit>& edits) {
@@ -528,10 +603,10 @@ apply(const Layout& layout, std::vector<Edit>& edits) {
 
 TomlPtr
 try_edits(const Layout& layout, const toml::table& expected, std::vector<Edit> edits) {
-    if (const auto patched = apply(layout, edits)) {
+    if (auto patched = apply(layout, edits)) {
         try {
-            auto root = read_source(*patched);
-            if (equal(root->tree, expected))
+            auto root = read_source(Bytes(std::move(*patched)));
+            if (equal(root->tree(), expected))
                 return root;
         } catch (const Error& e) {
             if (e.code != ErrorCode::parse)
@@ -544,18 +619,18 @@ try_edits(const Layout& layout, const toml::table& expected, std::vector<Edit> e
 TomlPtr
 reconcile(const TomlPtr& previous, const toml::table& updated) {
     py::gil_scoped_release release;
-    if (equal(previous->tree, updated))
+    if (equal(previous->tree(), updated))
         return previous;
-    const Layout layout(previous->source, previous->tree);
+    const Layout layout(previous->source.view(), previous->tree());
     std::vector<Edit> edits;
-    plan_diff(layout, previous->tree, updated, previous->tree, {}, edits);
+    plan_diff(layout, previous->tree(), updated, previous->tree(), {}, edits);
     if (auto patched = try_edits(layout, updated, std::move(edits)))
         return patched;
 
     // Some structural changes cannot keep every token (e.g. removing the only dotted
     // declaration of an implicit table). Retain source comments even on canonical fallback.
     std::string output;
-    for (const auto comment : comments(previous->source)) {
+    for (const auto comment : comments(previous->source.view())) {
         output += comment;
         output += layout.newline();
     }
@@ -569,8 +644,8 @@ reconcile(const TomlPtr& previous, const toml::table& updated) {
             output += ch;
         }
     try {
-        auto result = read_source(output);
-        if (!equal(result->tree, updated))
+        auto result = read_source(Bytes(std::move(output)));
+        if (!equal(result->tree(), updated))
             throw Error(ErrorCode::serialization, "TOML serialization changed a value");
         return result;
     } catch (const Error& e) {
@@ -582,7 +657,7 @@ reconcile(const TomlPtr& previous, const toml::table& updated) {
 
 const toml::table&
 selected_table(const TomlSource& root, const Path& path) {
-    const auto* node = lookup(root.tree, path);
+    const auto* node = lookup(root.tree(), path);
     const auto* table = node ? node->as_table() : nullptr;
     if (!table)
         throw Error(ErrorCode::type, "TOML table does not exist: " + format_path(path));
@@ -591,15 +666,14 @@ selected_table(const TomlSource& root, const Path& path) {
 
 std::optional<std::string>
 view_source(const TomlSource& root, const Path& scope, const toml::table& selected) {
-    const Layout layout(root.source, root.tree);
-    if (!layout.header(selected))
+    const auto& layout = root.views();
+    const auto positions = layout.sections(selected, scope);
+    if (positions.empty())
         return std::nullopt;
     const auto& headers = layout.headers();
     std::string contents, descendants;
-    for (std::size_t i = 0; i < headers.size(); ++i) {
+    for (const auto i : positions) {
         const auto& header = headers[i];
-        if (!has_prefix(header.path, scope))
-            continue;
         const auto start = layout.offset(header.location.begin);
         const auto body = layout.line_end(layout.offset(header.location.end));
         const auto end = i + 1 == headers.size()
@@ -672,9 +746,10 @@ toml_to_python(const toml::node& node) {
 }
 
 struct TomlValue final : FormatValue {
-    TomlValue(TomlPtr root, Path scope)
+    TomlValue(TomlPtr root, Path scope, Projection body)
         : root(std::move(root)),
-          scope(std::move(scope)) {}
+          scope(std::move(scope)),
+          body_(body) {}
 
     Kind
     kind() const noexcept override {
@@ -683,12 +758,19 @@ struct TomlValue final : FormatValue {
 
     std::string
     serialize() const override {
+        return std::string(serialize_bytes().view());
+    }
+
+    Bytes
+    serialize_bytes() const override {
         if (scope.empty())
             return root->source;
+        if (body_)
+            return root->source.slice(body_->offset, body_->length);
         const auto& contents = table();
         if (auto preserved = view_source(*root, scope, contents))
-            return std::move(*preserved);
-        return format_table(contents);
+            return Bytes(std::move(*preserved));
+        return Bytes(format_table(contents));
     }
 
     py::object
@@ -698,11 +780,24 @@ struct TomlValue final : FormatValue {
 
     const toml::table&
     table() const {
-        return selected_table(*root, scope);
+        if (!body_)
+            return selected_table(*root, scope);
+        // A catalog section has no descendants or out-of-line declarations.
+        // Read its typed fields in isolation. Edits still use root positions.
+        std::call_once(once_, [&] {
+            const auto body = root->source.view().substr(body_->offset, body_->length);
+            fields_ = std::make_unique<const toml::table>(parse_tree(body));
+        });
+        return *fields_;
     }
 
     TomlPtr root;
     Path scope;
+
+private:
+    Projection body_;
+    mutable std::once_flag once_;
+    mutable std::unique_ptr<const toml::table> fields_;
 };
 
 struct TomlFragment final : FormatValue {
@@ -730,8 +825,8 @@ struct TomlFragment final : FormatValue {
 };
 
 Value
-make_toml(TomlPtr root, Path scope = {}) {
-    return std::make_shared<const TomlValue>(std::move(root), std::move(scope));
+make_toml(TomlPtr root, Path scope = {}, Projection body = {}) {
+    return std::make_shared<const TomlValue>(std::move(root), std::move(scope), body);
 }
 
 Value
@@ -762,8 +857,8 @@ std::string
 strict_string(py::handle value) {
     const auto converted = from_python(value);
     if (const auto* bytes = std::get_if<Bytes>(&converted))
-        return strict_string(std::string_view(bytes->data()));
-    return std::get<Utf8>(converted).data();
+        return strict_string(bytes->view());
+    return std::string(std::get<Utf8>(converted).view());
 }
 
 void add_python(toml::array& output, py::handle value, std::unordered_set<PyObject*>& stack);
@@ -844,9 +939,9 @@ toml::array
 box_value(const Value& value) {
     toml::array result;
     if (const auto* text = std::get_if<Utf8>(&value)) {
-        result.push_back(text->data());
+        result.push_back(text->view());
     } else if (const auto* bytes = std::get_if<Bytes>(&value)) {
-        result.push_back(strict_string(std::string_view(bytes->data())));
+        result.push_back(strict_string(bytes->view()));
     } else if (const auto* formatted = std::get_if<std::shared_ptr<const FormatValue>>(&value)) {
         if (const auto* table = dynamic_cast<const TomlValue*>(formatted->get()))
             result.push_back(table->table());
@@ -870,11 +965,13 @@ json_from_toml(const toml::node& node) {
         using T = std::remove_cvref_t<decltype(element)>;
         if constexpr (std::is_same_v<T, toml::table>) {
             JsonTree json(jsoncons::json_object_arg);
+            json.reserve(element.size());
             for (const auto& [key, value] : element)
-                json.try_emplace(key.str(), json_from_toml(value));
+                JsonPolicy::append_unique(json, key.str(), json_from_toml(value));
             return json;
         } else if constexpr (std::is_same_v<T, toml::array>) {
             JsonTree json(jsoncons::json_array_arg);
+            json.reserve(element.size());
             for (const auto& value : element)
                 json.push_back(json_from_toml(value));
             return json;
@@ -957,7 +1054,7 @@ Path
 operand_path(Session& s, py::handle key) {
     const auto value = s.resolve(key);
     if (const auto* text = std::get_if<Utf8>(&value))
-        return parse_path(text->data());
+        return parse_path(text->view());
     throw Error(ErrorCode::type, "TOML key path must be a string");
 }
 
@@ -969,7 +1066,7 @@ append_dependencies(std::vector<NodePtr>& refs, py::handle value) {
 
 Value
 rename_value(const TomlValue& input, const Path& from, const Path& to) {
-    auto updated = input.root->tree;
+    auto updated = input.root->tree();
     auto old_parent_path = from;
     auto new_parent_path = to;
     old_parent_path.pop_back();
@@ -979,7 +1076,7 @@ rename_value(const TomlValue& input, const Path& from, const Path& to) {
         throw Error(ErrorCode::operation, "TOML key does not exist: " + format_path(from));
     if (from == to)
         return make_toml(input.root, input.scope);
-    const auto* original = lookup(input.root->tree, from);
+    const auto* original = lookup(input.root->tree(), from);
     old_parent->erase(from.back());
     auto* new_parent = ensure_table(updated, new_parent_path, true);
     if (!new_parent->insert(to.back(), *original).second)
@@ -988,7 +1085,7 @@ rename_value(const TomlValue& input, const Path& from, const Path& to) {
         const auto& old_table = selected_table(*input.root, old_parent_path);
         const auto entry = old_table.find(from.back());
         const auto& key = entry->first;
-        const Layout layout(input.root->source, input.root->tree);
+        const Layout layout(input.root->source.view(), input.root->tree());
         const auto begin = layout.offset(key.source().begin);
         const auto end = layout.offset(key.source().end);
         const auto replacement = format_key(to.back());
@@ -1022,9 +1119,9 @@ void
 bind_toml(py::module_& module) {
     register_format(
         Kind::toml,
-        [](std::string_view input) {
+        [](const Bytes& input) {
             py::gil_scoped_release release;
-            return make_toml(read_source(input));
+            return make_toml(read_input(input));
         },
         [](py::handle value) {
             if (!py::isinstance<py::dict>(value))
@@ -1043,7 +1140,7 @@ bind_toml(py::module_& module) {
                     [input = std::move(input)](Session& s) {
                         const auto value = s.resolve(input);
                         py::gil_scoped_release release;
-                        return make_toml(read_source(std::get<Utf8>(value).data()));
+                        return make_toml(read_input(Bytes(std::get<Utf8>(value))));
                     },
                     true,
                     {},
@@ -1086,8 +1183,10 @@ bind_toml(py::module_& module) {
                         const auto input = s.eval(node);
                         const auto& value = toml_value(input);
                         auto scope = join_path(value.scope, operand_path(s, path));
-                        selected_table(*value.root, scope);
-                        return make_toml(value.root, std::move(scope));
+                        const auto body = value.root->section(scope);
+                        if (!body)
+                            selected_table(*value.root, scope);
+                        return make_toml(value.root, std::move(scope), body);
                     }
                 ));
             },
@@ -1122,7 +1221,11 @@ bind_toml(py::module_& module) {
                      fallback = std::move(fallback)](Session& s) {
                         const auto input = s.eval(node);
                         const auto& value = toml_value(input);
-                        const auto path = operand_path(s, key);
+                        auto path = operand_path(s, key);
+                        if (value.scope.empty()) {
+                            if (auto body = value.root->section(path))
+                                return make_toml(value.root, std::move(path), body);
+                        }
                         if (const auto* element = lookup(value.table(), path)) {
                             if (element->is_table())
                                 return make_toml(value.root, join_path(value.scope, path));
@@ -1156,7 +1259,7 @@ bind_toml(py::module_& module) {
                         auto path = join_path(tree.scope, operand_path(s, key));
                         const auto name = std::move(path.back());
                         path.pop_back();
-                        auto updated = tree.root->tree;
+                        auto updated = tree.root->tree();
                         const auto data = box_value(s.resolve(value));
                         ensure_table(updated, path, true)->insert_or_assign(name, data[0]);
                         return make_toml(reconcile(tree.root, updated), tree.scope);
@@ -1181,7 +1284,7 @@ bind_toml(py::module_& module) {
                         auto path = join_path(tree.scope, operand_path(s, key));
                         const auto name = std::move(path.back());
                         path.pop_back();
-                        auto updated = tree.root->tree;
+                        auto updated = tree.root->tree();
                         if (auto* table = ensure_table(updated, path, false))
                             table->erase(name);
                         return make_toml(reconcile(tree.root, updated), tree.scope);
@@ -1238,7 +1341,7 @@ bind_toml(py::module_& module) {
                         const auto* table = incoming[0].as_table();
                         if (!table)
                             throw Error(ErrorCode::type, "TOML merge requires an incoming table");
-                        auto updated = tree.root->tree;
+                        auto updated = tree.root->tree();
                         merge_table(*ensure_table(updated, tree.scope, false), *table, conflict);
                         return make_toml(reconcile(tree.root, updated), tree.scope);
                     },

@@ -1,18 +1,18 @@
 #include "syntwine/detail/telemetry/telemetry_internal.hpp"
 
-#include <curl/curl.h>
 #include <jsoncons/json.hpp>
+#include <pybind11/stl.h>
 #include <sqlite3.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdlib>
 #include <exception>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 
 namespace syntwine::telemetry {
@@ -30,19 +30,8 @@ array() {
     return Json(jsoncons::json_array_arg);
 }
 
-template <class T>
-Json
-optional_json(const std::optional<T>& item) {
-    return item ? Json(*item) : Json::null();
-}
-
-Json
-optional_text(const std::string& item) {
-    return item.empty() ? Json::null() : Json(item);
-}
-
 std::string_view
-status(const std::string& code) {
+status(std::string_view code) {
     return code.empty() ? "ok" : "error";
 }
 
@@ -75,132 +64,344 @@ pending_sinks() {
     static PendingSinks pending;
     return pending;
 }
-} // namespace
 
 std::string
 hex_id(std::uint64_t value) {
-    constexpr std::string_view digits = "0123456789abcdef";
     std::string output(16, '0');
-    for (std::size_t i = output.size(); i > 0; --i, value >>= 4)
-        output[i - 1] = digits[value & 15];
+    write_hex(output.data(), value);
     return output;
 }
 
-namespace {
-Json
-record_json(const Build& build, const Record& record, bool is_span) {
-    auto out = object();
-    out["trace_id"] = build.trace_id;
-    out["build_id"] = build.build_id;
-    out["span_id"] = hex_id(record.id);
-    out["parent_span_id"] = record.parent ? Json(hex_id(record.parent)) : Json::null();
-    out["node_id"] = record.node ? Json(record.node) : Json::null();
-    out["source_id"] = optional_text(record.source_id);
-    out["operation"] = record.operation.empty() ? record.name : record.operation;
-    out["type"] = is_span ? "span" : "event";
-    out["name"] = record.name;
-    out["status"] = status(record.error_code);
-    out["error_code"] = optional_text(record.error_code);
-    out["start_ns"] = record.start;
-    out["duration_ns"] = record.duration;
-    out["input_bytes"] = optional_json(record.input);
-    out["output_bytes"] = optional_json(record.output);
-    out["characters"] = optional_json(record.characters);
-    out["tokens"] = optional_json(record.tokens);
-    out["cache_hit"] = optional_json(record.cache_hit);
-    out["discovered_dependencies"] = optional_json(record.discovered_dependencies);
-    if (record.dependency_node)
-        out["dependency_node_id"] = record.dependency_node;
-    return out;
+std::optional<std::string_view>
+nonempty(std::string_view item) {
+    return item.empty() ? std::nullopt : std::optional(item);
 }
 
-Json
-metrics_json(const Build& build) {
-    auto out = object();
+template <class String>
+struct Fields {
+    String ok{"ok"}, error{"error"}, span_type{"span"}, event_type{"event"};
+    String trace_id{"trace_id"}, build_id{"build_id"};
+    String span_id{"span_id"}, parent_span_id{"parent_span_id"};
+    String node_id{"node_id"}, source_id{"source_id"}, operation{"operation"};
+    String type{"type"}, name{"name"}, status{"status"}, error_code{"error_code"};
+    String start_ns{"start_ns"}, duration_ns{"duration_ns"};
+    String input_bytes{"input_bytes"}, output_bytes{"output_bytes"};
+    String characters{"characters"}, tokens{"tokens"}, cache_hit{"cache_hit"};
+    String discovered_dependencies{"discovered_dependencies"};
+    String parent_node_id{"parent_node_id"}, child_node_id{"child_node_id"};
+    String discovered{"discovered"}, dependency_node_id{"dependency_node_id"};
+
+    String builds{"builds"};
+    String failed_builds{"failed_builds"};
+    String build_duration_ns{"build_duration_ns"};
+    String nodes{"nodes"};
+    String cache_hits{"cache_hits"};
+    String native_operations_duration_ns{"native_operations_duration_ns"};
+    String python_callbacks_duration_ns{"python_callbacks_duration_ns"};
+    String token_duration_ns{"token_duration_ns"};
+    String dropped_events{"dropped_events"};
+    String sink_dropped_events{"sink_dropped_events"};
+    String content_base64{"content_base64"};
+    String content_omitted_bytes{"content_omitted_bytes"};
+    String spans{"spans"};
+    String events{"events"};
+    String dependencies{"dependencies"};
+    String metrics{"metrics"};
+};
+
+// A finite interpreter-local vocabulary. User-provided labels and trace IDs
+// are retained only by their own projection.
+struct PythonFields : Fields<py::str> {
+    std::array<py::object, 128> ids;
+    py::dict defaults;
+
+    PythonFields() {
+        for (std::size_t i = 0; i < ids.size(); ++i)
+            ids[i] = py::str(hex_id(i));
+        for (auto* field :
+             {&trace_id,
+              &build_id,
+              &span_id,
+              &parent_span_id,
+              &node_id,
+              &source_id,
+              &operation,
+              &type,
+              &name,
+              &status,
+              &error_code,
+              &start_ns,
+              &duration_ns,
+              &input_bytes,
+              &output_bytes,
+              &characters,
+              &tokens,
+              &cache_hit,
+              &discovered_dependencies})
+            defaults[*field] = py::none();
+        defaults[status] = ok;
+        defaults[type] = span_type;
+    }
+};
+
+const PythonFields&
+python_fields() {
+    constexpr auto key = "syntwine.telemetry.fields";
+    auto* dict = PyInterpreterState_GetDict(PyInterpreterState_Get());
+    if (!dict)
+        throw std::runtime_error("telemetry: interpreter state unavailable");
+    auto* obj = PyDict_GetItemString(dict, key);
+    if (!obj) {
+        auto owner = std::make_unique<PythonFields>();
+        py::capsule capsule(owner.get(), key, [](void* data) {
+            delete static_cast<PythonFields*>(data);
+        });
+        owner.release();
+        // A finalizer can re-enter while allocating the schema. Keep the
+        // first published instance alive for all in-flight projections.
+        obj = PyDict_SetDefault(dict, py::str(key).ptr(), capsule.ptr());
+        if (!obj)
+            throw py::error_already_set();
+    }
+    auto* fields = static_cast<const PythonFields*>(PyCapsule_GetPointer(obj, key));
+    if (!fields)
+        throw py::error_already_set();
+    return *fields;
+}
+
+struct JsonWriter {
+    using String = std::string_view;
+    static constexpr Fields<String> key{};
+    String trace, build;
+
+    explicit JsonWriter(const Build& source)
+        : trace(source.trace_id),
+          build(source.build_id) {}
+
+    static String
+    title(String name) {
+        return name;
+    }
+
+    static auto
+    identifier(std::uint64_t id) {
+        return hex_id(id);
+    }
+
+    static Json
+    fresh() {
+        return object();
+    }
+};
+
+py::dict
+copy_dict(const py::dict& source) {
+    auto* result = PyDict_Copy(source.ptr());
+    if (!result)
+        throw py::error_already_set();
+    return py::reinterpret_steal<py::dict>(result);
+}
+
+struct Snapshot {
+    using String = py::str;
+    const PythonFields& key = python_fields();
+    String trace, build;
+    py::dict defaults;
+
+    struct Cell {
+        std::string_view label;
+        py::object result;
+    };
+
+    mutable RecentLabels<Cell> recent;
+
+    explicit Snapshot(const Build& source)
+        : trace(source.trace_id),
+          build(source.build_id),
+          defaults(copy_dict(key.defaults)) {
+        defaults[key.trace_id] = trace;
+        defaults[key.build_id] = build;
+    }
+
+    py::object
+    identifier(std::uint64_t id) const {
+        if (id < key.ids.size())
+            return key.ids[id];
+        return py::str(hex_id(id));
+    }
+
+    py::handle
+    title(std::string_view name) const {
+        auto& cell = recent[name];
+        if (!cell.result || cell.label != name) {
+            cell.label = name;
+            cell.result = py::str(name);
+        }
+        return cell.result;
+    }
+
+    py::dict
+    fresh() const {
+        return copy_dict(defaults);
+    }
+};
+
+// Both projections use the same schema. The Python row starts as a shallow
+// copy containing only immutable values (IDs, strings and None).
+template <class Object>
+struct RecordView {
+    static constexpr bool prefilled = std::is_same_v<Object, py::dict>;
+    using Writer = std::conditional_t<prefilled, Snapshot, JsonWriter>;
+    using String = typename Writer::String;
+    Writer view;
+
+    explicit RecordView(const Build& build)
+        : view(build) {}
+
+    template <class Value>
+    static void
+    put(Object& out, const String& key, const Value& value) {
+        if constexpr (std::is_same_v<Object, Json>)
+            out[key] = value;
+        else if constexpr (std::is_base_of_v<py::handle, Value>) {
+            if (PyDict_SetItem(out.ptr(), key.ptr(), value.ptr()) < 0)
+                throw py::error_already_set();
+        } else
+            put(out, key, py::cast(value));
+    }
+
+    template <class Value>
+    static void
+    field(Object& out, const String& key, const std::optional<Value>& value) {
+        if constexpr (prefilled) {
+            if (value)
+                put(out, key, *value);
+        } else
+            put(out, key, value);
+    }
+
+    Object
+    operator()(const Edge& edge) const {
+        const auto& k = view.key;
+        Object out;
+        put(out, k.parent_node_id, edge.parent);
+        put(out, k.child_node_id, edge.child);
+        put(out, k.discovered, edge.discovered);
+        return out;
+    }
+
+    Object
+    operator()(const Record& record, bool is_span) const {
+        const auto& k = view.key;
+        auto out = view.fresh();
+        if constexpr (!prefilled) {
+            put(out, k.trace_id, view.trace);
+            put(out, k.build_id, view.build);
+        }
+        put(out, k.span_id, view.identifier(record.id));
+        if (record.parent)
+            put(out, k.parent_span_id, view.identifier(record.parent));
+        else if constexpr (!prefilled)
+            put(out, k.parent_span_id, std::optional<std::string>{});
+        field(out, k.node_id, record.node ? std::optional(record.node) : std::nullopt);
+        if (!record.source_id.empty())
+            put(out, k.source_id, view.title(record.source_id));
+        else if constexpr (!prefilled)
+            put(out, k.source_id, std::optional<std::string>{});
+        put(out, k.operation, view.title(record.operation_name()));
+        if (!prefilled || !is_span)
+            put(out, k.type, is_span ? k.span_type : k.event_type);
+        put(out, k.name, view.title(record.name));
+        if (!prefilled || !record.error_code.empty()) {
+            put(out, k.status, record.error_code.empty() ? k.ok : k.error);
+            put(out, k.error_code, nonempty(record.error_code));
+        }
+        put(out, k.start_ns, record.start);
+        put(out, k.duration_ns, record.duration);
+        field(out, k.input_bytes, record.get(Measure::input));
+        field(out, k.output_bytes, record.get(Measure::output));
+        field(out, k.characters, record.get(Measure::characters));
+        field(out, k.tokens, record.get(Measure::tokens));
+        field(out, k.cache_hit, record.cache_hit);
+        field(out, k.discovered_dependencies, record.get(Measure::discovered_dependencies));
+        if (record.dependency_node)
+            put(out, k.dependency_node_id, record.dependency_node);
+        return out;
+    }
+};
+
+template <class Object>
+Object
+metrics_view(const Build& build, const auto& key) {
+    Object out;
     if (!build.metrics)
         return out;
-    out["builds"] = 1;
-    out["failed_builds"] = static_cast<unsigned>(!build.error_code.empty());
-    out["build_duration_ns"] = build.duration;
+    out[key.builds] = 1;
+    out[key.failed_builds] = static_cast<unsigned>(!build.error_code.empty());
+    out[key.build_duration_ns] = build.duration;
     if (build.output_bytes)
-        out["output_bytes"] = *build.output_bytes;
-    out["nodes"] = build.metrics->nodes;
-    out["cache_hits"] = build.metrics->cache_hits;
-    out["native_operations_duration_ns"] = build.metrics->native_ns;
-    out["python_callbacks_duration_ns"] = build.metrics->python_ns;
-    out["token_duration_ns"] = build.metrics->token_ns;
-    out["dropped_events"] = build.dropped_events;
-    out["sink_dropped_events"] = build.sink_dropped_events;
+        out[key.output_bytes] = *build.output_bytes;
+    out[key.nodes] = build.metrics->nodes;
+    out[key.cache_hits] = build.metrics->cache_hits;
+    out[key.native_operations_duration_ns] = build.metrics->native_ns;
+    out[key.python_callbacks_duration_ns] = build.metrics->python_ns;
+    out[key.token_duration_ns] = build.metrics->token_ns;
+    out[key.dropped_events] = build.dropped_events;
+    out[key.sink_dropped_events] = build.sink_dropped_events;
     return out;
 }
 
-Json
-build_json(const Build& build) {
-    auto out = object();
-    out["trace_id"] = build.trace_id;
-    out["build_id"] = build.build_id;
-    out["type"] = "build";
-    out["status"] = status(build.error_code);
-    out["error_code"] = optional_text(build.error_code);
-    out["start_ns"] = build.start;
-    out["duration_ns"] = build.duration;
-    out["output_bytes"] = optional_json(build.output_bytes);
-    out["dropped_events"] = build.dropped_events;
-    out["sink_dropped_events"] = build.sink_dropped_events;
-    if (build.content_base64)
-        out["content_base64"] = *build.content_base64;
-    if (build.content_omitted_bytes)
-        out["content_omitted_bytes"] = build.content_omitted_bytes;
-    auto spans = array();
-    for (const auto& span : build.spans)
-        spans.push_back(record_json(build, span, true));
-    out["spans"] = std::move(spans);
-    auto events = array();
-    for (const auto& event : build.events)
-        events.push_back(record_json(build, event, false));
-    out["events"] = std::move(events);
-    auto dependencies = array();
-    for (const auto& edge : build.dependencies) {
-        auto value = object();
-        value["parent_node_id"] = edge.parent;
-        value["child_node_id"] = edge.child;
-        value["discovered"] = edge.discovered;
-        dependencies.push_back(std::move(value));
-    }
-    out["dependencies"] = std::move(dependencies);
-    out["metrics"] = metrics_json(build);
-    return out;
-}
-
-py::object
-to_python(const Json& item) {
-    if (item.is_null())
-        return py::none();
-    if (item.is_bool())
-        return py::bool_(item.as<bool>());
-    if (item.is_number())
-        return py::int_(item.as<std::uint64_t>());
-    if (item.is_string()) {
-        const auto value = item.as_string_view();
-        return py::str(value.data(), value.size());
-    }
-    if (item.is_array()) {
-        py::list result(item.size());
-        std::size_t index = 0;
-        for (const auto& value : item.array_range())
-            result[index++] = to_python(value);
+template <class Object, class Item, class Make>
+auto
+list_view(const std::vector<Item>& items, Make make) {
+    if constexpr (std::is_same_v<Object, Json>) {
+        auto result = array();
+        result.reserve(items.size());
+        for (const auto& item : items)
+            result.push_back(make(item));
+        return result;
+    } else {
+        py::list result(items.size());
+        for (std::size_t i = 0; i < items.size(); ++i)
+            PyList_SET_ITEM(result.ptr(), i, make(items[i]).release().ptr());
         return result;
     }
-    py::dict result;
-    for (const auto& member : item.object_range())
-        result[py::str(member.key())] = to_python(member.value());
-    return result;
+}
+
+template <class Object>
+Object
+build_view(const Build& build) {
+    const RecordView<Object> project(build);
+    const auto& key = project.view.key;
+    Object out;
+    out[key.trace_id] = project.view.trace;
+    out[key.build_id] = project.view.build;
+    out[key.type] = "build";
+    out[key.status] = status(build.error_code);
+    out[key.error_code] = nonempty(build.error_code);
+    out[key.start_ns] = build.start;
+    out[key.duration_ns] = build.duration;
+    out[key.output_bytes] = build.output_bytes;
+    out[key.dropped_events] = build.dropped_events;
+    out[key.sink_dropped_events] = build.sink_dropped_events;
+    if (build.content_base64)
+        out[key.content_base64] = *build.content_base64;
+    if (build.content_omitted_bytes)
+        out[key.content_omitted_bytes] = build.content_omitted_bytes;
+    out[key.spans] =
+        list_view<Object>(build.spans, [&](const Record& span) { return project(span, true); });
+    out[key.events] =
+        list_view<Object>(build.events, [&](const Record& event) { return project(event, false); });
+    out[key.dependencies] =
+        list_view<Object>(build.dependencies, [&](const Edge& edge) { return project(edge); });
+    out[key.metrics] = metrics_view<Object>(build, key);
+    return out;
 }
 } // namespace
 
 py::dict
 build_python(const Build& build) {
-    return to_python(build_json(build)).cast<py::dict>();
+    return build_view<py::dict>(build);
 }
 
 Sink::Sink(std::size_t capacity)
@@ -344,7 +545,7 @@ JSONLSink::export_batch(Batch& batch) {
     std::ofstream out(path_, std::ios::binary | std::ios::app);
     out.exceptions(std::ios::badbit | std::ios::failbit);
     for (const auto& build : batch) {
-        build_json(*build).dump(out);
+        build_view<Json>(*build).dump(out);
         out.put('\n');
     }
     out.close();
@@ -467,11 +668,6 @@ constexpr auto schema = R"SQL(
     CREATE INDEX IF NOT EXISTS metrics_name ON metrics(name);
 )SQL";
 
-std::optional<std::string_view>
-nonempty(std::string_view item) {
-    return item.empty() ? std::nullopt : std::optional(item);
-}
-
 void
 write_records(
     Statement& write,
@@ -479,6 +675,7 @@ write_records(
     const std::vector<Record>& records,
     bool is_span
 ) {
+    const RecordView<Json> project(build);
     for (const auto& record : records) {
         const auto parent = record.parent ? std::optional(hex_id(record.parent)) : std::nullopt;
         const auto node = record.node ? std::optional(record.node) : std::nullopt;
@@ -489,15 +686,15 @@ write_records(
             build.build_id,
             node,
             nonempty(record.source_id),
-            record.operation.empty() ? record.name : record.operation,
+            record.operation_name(),
             record.name,
             status(record.error_code),
             record.start,
             record.duration,
             nonempty(record.error_code),
-            record.input,
-            record.output,
-            dump(record_json(build, record, is_span))
+            record.get(Measure::input),
+            record.get(Measure::output),
+            dump(project(record, is_span))
         );
     }
 }
@@ -534,11 +731,11 @@ SQLiteSink::export_batch(Batch& batch) {
             build->output_bytes,
             nonempty(build->error_code),
             build->dropped_events,
-            dump(build_json(*build))
+            dump(build_view<Json>(*build))
         );
         write_records(spans, *build, build->spans, true);
         write_records(events, *build, build->events, false);
-        const auto values = metrics_json(*build);
+        const auto values = metrics_view<Json>(*build, JsonWriter::key);
         for (const auto& item : values.object_range())
             metrics.write(
                 build->trace_id,
@@ -573,26 +770,22 @@ Json
 otlp_attributes(const Build& build, const Record& record) {
     auto attrs = array();
     attribute(attrs, "syntwine.build_id", build.build_id);
-    attribute(
-        attrs,
-        "syntwine.operation",
-        record.operation.empty() ? record.name : record.operation
-    );
-    attribute(attrs, "syntwine.error_code", optional_text(record.error_code));
-    attribute(attrs, "syntwine.source_id", optional_text(record.source_id));
+    attribute(attrs, "syntwine.operation", record.operation_name());
+    attribute(attrs, "syntwine.error_code", nonempty(record.error_code));
+    attribute(attrs, "syntwine.source_id", nonempty(record.source_id));
     if (record.node)
         attribute(attrs, "syntwine.node_id", record.node);
     if (record.dependency_node)
         attribute(attrs, "syntwine.dependency_node_id", record.dependency_node);
-    attribute(attrs, "syntwine.input_bytes", optional_json(record.input));
-    attribute(attrs, "syntwine.output_bytes", optional_json(record.output));
-    attribute(attrs, "syntwine.characters", optional_json(record.characters));
-    attribute(attrs, "syntwine.tokens", optional_json(record.tokens));
-    attribute(attrs, "syntwine.cache_hit", optional_json(record.cache_hit));
+    attribute(attrs, "syntwine.input_bytes", record.get(Measure::input));
+    attribute(attrs, "syntwine.output_bytes", record.get(Measure::output));
+    attribute(attrs, "syntwine.characters", record.get(Measure::characters));
+    attribute(attrs, "syntwine.tokens", record.get(Measure::tokens));
+    attribute(attrs, "syntwine.cache_hit", record.cache_hit);
     attribute(
         attrs,
         "syntwine.discovered_dependencies",
-        optional_json(record.discovered_dependencies)
+        record.get(Measure::discovered_dependencies)
     );
     return attrs;
 }
@@ -658,7 +851,7 @@ otlp_metrics(const Batch& batch, std::uint64_t& points_count) {
     for (const auto& build : batch) {
         if (!pending(build, Signal::metrics))
             continue;
-        const auto values = metrics_json(*build);
+        const auto values = metrics_view<Json>(*build, JsonWriter::key);
         for (const auto& item : values.object_range()) {
             ++points_count;
             auto point = object();
@@ -721,146 +914,6 @@ otlp_envelope(
     request[resource_key] = std::move(resources);
     return dump(request);
 }
-
-struct Response {
-    long code = 0;
-    std::string body;
-    bool truncated = false;
-};
-
-size_t
-receive_response(char* bytes, size_t size, size_t count, void* storage) noexcept {
-    constexpr std::size_t limit = 65536;
-    auto& response = *static_cast<Response*>(storage);
-    const auto available = size * count;
-    const auto retained = std::min(available, limit - response.body.size());
-    try {
-        response.body.append(bytes, retained);
-        response.truncated |= retained < available;
-        return available;
-    } catch (...) {
-        return 0;
-    }
-}
-
-using CurlHeaders = std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)>;
-
-void
-append_header(CurlHeaders& headers, const std::string& header) {
-    auto* list = curl_slist_append(headers.get(), header.c_str());
-    if (!list)
-        throw std::bad_alloc();
-    headers.release();
-    headers.reset(list);
-}
-
-void
-check_curl(CURLcode status) {
-    if (status != CURLE_OK)
-        throw std::runtime_error(std::string("OTLP telemetry: ") + curl_easy_strerror(status));
-}
-
-#ifdef __linux__
-const char*
-environment_path(const char* name) {
-    const auto* path = std::getenv(name);
-    return path && *path ? path : nullptr;
-}
-
-const char*
-linux_ca_bundle() {
-    if (const auto* bundle = environment_path("CURL_CA_BUNDLE"))
-        return bundle;
-    if (const auto* bundle = environment_path("SSL_CERT_FILE"))
-        return bundle;
-    // A manylinux build image need not use the same trust-store path as its caller.
-    constexpr const char* system_bundles[] = {
-        "/etc/ssl/certs/ca-certificates.crt",
-        "/etc/pki/tls/certs/ca-bundle.crt",
-        "/etc/ssl/ca-bundle.pem",
-        "/etc/ssl/cert.pem",
-        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
-    };
-    for (const auto* path : system_bundles) {
-        std::error_code error;
-        if (std::filesystem::is_regular_file(path, error))
-            return path;
-    }
-    return nullptr;
-}
-#endif
-
-class Http {
-public:
-    Http(const OTLPSink::Headers& headers, double timeout)
-        : headers_(nullptr, curl_slist_free_all),
-          handle_(make_handle(), curl_easy_cleanup) {
-        if (!handle_)
-            throw std::runtime_error("OTLP telemetry: cannot allocate HTTP client");
-        append_header(headers_, "Content-Type: application/json");
-        for (const auto& [key, value] : headers)
-            append_header(headers_, key + ": " + value);
-        set(CURLOPT_HTTPHEADER, headers_.get());
-        set(CURLOPT_POST, 1L);
-        set(CURLOPT_NOSIGNAL, 1L);
-        set(CURLOPT_TIMEOUT_MS, static_cast<long>(std::ceil(timeout * 1000)));
-        set(CURLOPT_WRITEFUNCTION, &receive_response);
-        set(CURLOPT_ERRORBUFFER, error_.data());
-#ifdef __linux__
-        if (const auto* bundle = linux_ca_bundle()) {
-            set(CURLOPT_CAINFO, bundle);
-            set(CURLOPT_PROXY_CAINFO, bundle);
-        }
-        if (const auto* directory = environment_path("SSL_CERT_DIR")) {
-            set(CURLOPT_CAPATH, directory);
-            set(CURLOPT_PROXY_CAPATH, directory);
-        }
-#endif
-    }
-
-    Response
-    send(const std::string& url, const std::string& payload) {
-        Response response;
-        set(CURLOPT_URL, url.c_str());
-        set(CURLOPT_POSTFIELDS, payload.data());
-        set(CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(payload.size()));
-        set(CURLOPT_WRITEDATA, &response);
-        error_.front() = '\0';
-        if (const auto result = curl_easy_perform(handle_.get()); result != CURLE_OK) {
-            const auto* detail = error_.front() ? error_.data() : curl_easy_strerror(result);
-            throw std::runtime_error("OTLP telemetry: " + url + ": " + detail);
-        }
-        check_curl(curl_easy_getinfo(handle_.get(), CURLINFO_RESPONSE_CODE, &response.code));
-        return response;
-    }
-
-private:
-    static CURL*
-    make_handle() {
-        struct CurlGlobal {
-            CurlGlobal() {
-                check_curl(curl_global_init(CURL_GLOBAL_DEFAULT));
-            }
-
-            ~CurlGlobal() {
-                curl_global_cleanup();
-            }
-        };
-
-        static const CurlGlobal global;
-        return curl_easy_init();
-    }
-
-    template <class T>
-    void
-    set(CURLoption option, T value) {
-        check_curl(curl_easy_setopt(handle_.get(), option, value));
-    }
-
-    CurlHeaders headers_;
-    std::array<char, CURL_ERROR_SIZE> error_{};
-    std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle_;
-};
 
 std::string
 signal_url(std::string_view endpoint, std::string_view signal) {
@@ -988,6 +1041,12 @@ OTLPSink::OTLPSink(std::string endpoint, Headers headers, double timeout, std::s
         if (!valid_header(name, value))
             throw std::invalid_argument("invalid OTLP HTTP header");
     }
+
+    auto module = py::module_::import("syntwine._http");
+    auto factory = module.attr("_transport");
+    transport_ = static_cast<const Transport*>(PyCapsule_GetPointer(factory.ptr(), transport_name));
+    if (!transport_)
+        throw py::error_already_set();
 }
 
 std::optional<std::string>
@@ -1005,7 +1064,7 @@ OTLPSink::export_batch(Batch& batch) {
     if (spans.empty() && metrics.empty() && logs.empty())
         return;
 
-    Http client(headers_, timeout_);
+    auto client = transport_->connect(headers_, timeout_);
     std::string failure;
     auto send = [&](const Wire& wire, Json body, std::uint64_t count) {
         if (body.empty()) {
@@ -1013,8 +1072,10 @@ OTLPSink::export_batch(Batch& batch) {
             return;
         }
         const auto url = signal_url(endpoint_, wire.route);
-        const auto response =
-            client.send(url, otlp_envelope(wire.resource, wire.scope, wire.items, std::move(body)));
+        const auto response = client->send(
+            url,
+            otlp_envelope(wire.resource, wire.scope, wire.items, std::move(body))
+        );
         auto result = acknowledgement(response, wire, count, url);
         acknowledge(batch, wire.kind);
         if (result.rejected)

@@ -1,9 +1,8 @@
 """Typed, lazy document assembly on the native Syntwine engine."""
 
-from pathlib import Path as _Path
+from os import path as _path
 
 from . import _syntwine_native as _native
-from . import telemetry as telemetry
 from ._syntwine_native import (
     JSON,
     MD,
@@ -35,9 +34,13 @@ from ._syntwine_native import (
     operation,
     ops,
 )
-from .typing import JSONValue, TOMLTable, TOMLValue
+lazy from . import telemetry as telemetry
+lazy from . import typing as typing
+lazy from .typing import JSONValue, TOMLTable, TOMLValue
 
-_native._set_tokenizer_data_dir(_Path(_native.__file__).with_name("tokenizer"))
+_native._set_tokenizer_data_dir(
+    _path.join(_path.dirname(_native.__file__), "tokenizer")
+)
 
 __all__ = [
     "JSON",

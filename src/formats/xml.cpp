@@ -1,4 +1,5 @@
 #include "syntwine/detail/formats/xml.hpp"
+#include "syntwine/detail/formats/xml_reader.hpp"
 #include "syntwine/detail/platform/utf8.hpp"
 
 #include <libxml/parser.h>
@@ -97,13 +98,16 @@ struct NativeDocument {
 struct XmlResult {
     NativeDocument tree;
     std::optional<std::vector<xmlNode*>> selection;
-    std::optional<std::string> original;
+    std::optional<Bytes> original;
 };
 
 class XMLValue final : public FormatValue, public std::enable_shared_from_this<XMLValue> {
 public:
+    explicit XMLValue(Bytes validated)
+        : state_{{}, std::nullopt, std::move(validated)} {}
+
     explicit XMLValue(XmlResult result)
-        : result(std::move(result)) {}
+        : state_(std::move(result)) {}
 
     Kind
     kind() const noexcept override {
@@ -112,12 +116,27 @@ public:
 
     std::string serialize() const override;
 
+    Bytes
+    serialize_bytes() const override {
+        return state_.original ? *state_.original : Bytes(serialize());
+    }
+
     py::object
     to_python() const override {
         return py::cast(std::const_pointer_cast<XMLValue>(shared_from_this()));
     }
 
-    const XmlResult result;
+    const XmlResult& result() const;
+    NativeDocument clone() const;
+    Utf8 text(std::string_view separator) const;
+
+private:
+    std::optional<std::string_view> plain_source() const;
+
+    // Only the native tree can change: from absent to materialized once.
+    // The original bytes remain immutable and available to concurrent readers.
+    mutable std::mutex guard_;
+    mutable XmlResult state_;
 };
 
 using XmlPtr = std::shared_ptr<XMLValue>;
@@ -150,6 +169,7 @@ size_int(std::size_t size) {
 constexpr int parser_flags = XML_PARSE_NONET
                              | XML_PARSE_NOERROR
                              | XML_PARSE_NOWARNING
+                             | XML_PARSE_COMPACT
                              | XML_PARSE_BIG_LINES
 #if LIBXML_VERSION >= 21300
                              | XML_PARSE_NO_XXE
@@ -244,14 +264,9 @@ external_declarations(const xmlDoc* doc) {
 }
 
 XmlResult
-parse_xml_result(std::string_view source, bool keep_original = true) {
-    auto original = [&]() -> std::optional<std::string> {
-        if (keep_original)
-            return std::string(source);
-        return std::nullopt;
-    };
+parse_xml_result(std::string_view source) {
     if (source.empty())
-        return {{new_doc(), false}, std::vector<xmlNode*>{}, std::string{}};
+        return {{new_doc(), false}, std::vector<xmlNode*>{}, std::nullopt};
     auto full = read(source);
     // libxml's expansion mode drops references it cannot resolve without
     // external resources. Keep them rather than changing the document.
@@ -262,7 +277,7 @@ parse_xml_result(std::string_view source, bool keep_original = true) {
         const bool declaration = initial_declaration(source)
                                  || full.doc->encoding != nullptr
                                  || full.doc->standalone != -1;
-        return {{std::move(full.doc), declaration}, std::nullopt, original()};
+        return {{std::move(full.doc), declaration}, std::nullopt, std::nullopt};
     }
 
     if (initial_declaration(source) || !utf8_characters(source))
@@ -289,13 +304,46 @@ parse_xml_result(std::string_view source, bool keep_original = true) {
     }
     xmlUnlinkNode(root);
     xmlFreeNode(root);
-    return {{std::move(fragment.doc), false}, std::nullopt, original()};
+    return {{std::move(fragment.doc), false}, std::nullopt, std::nullopt};
+}
+
+const XmlResult&
+XMLValue::result() const {
+    const std::lock_guard lock(guard_);
+    if (!state_.tree.doc)
+        state_.tree = parse_xml_result(state_.original->view()).tree;
+    return state_;
+}
+
+std::optional<std::string_view>
+XMLValue::plain_source() const {
+    const std::lock_guard lock(guard_);
+    if (state_.tree.doc)
+        return {};
+    return state_.original->view();
+}
+
+bool
+plain_xml(const Bytes& source) {
+    const auto raw = source.view();
+    if (!PlainXml(raw).scan())
+        return false;
+    // XML 1.0 excludes U+FFFE and U+FFFF in addition to the controls
+    // checked in the scanner and the invalid scalars rejected by UTF-8.
+    const auto n = source.characters();
+    return n
+           && (*n == raw.size()
+               || (raw.find("\xef\xbf\xbe") == raw.npos && raw.find("\xef\xbf\xbf") == raw.npos));
 }
 
 Value
-parse_xml(std::string_view source) {
+parse_xml(const Bytes& source) {
     py::gil_scoped_release release;
-    return make_xml(parse_xml_result(source));
+    if (plain_xml(source))
+        return std::make_shared<XMLValue>(source);
+    auto parsed = parse_xml_result(source.view());
+    parsed.original = source;
+    return make_xml(std::move(parsed));
 }
 
 Value
@@ -304,10 +352,10 @@ xml_from_python(py::handle input) {
         return py::cast<XmlPtr>(input);
     if (py::isinstance<py::str>(input)) {
         auto text = from_python(input, Kind::text);
-        return parse_xml(std::get<Utf8>(text).data());
+        return parse_xml(Bytes(std::get<Utf8>(text)));
     }
     if (py::isinstance<py::bytes>(input))
-        return parse_xml(py::cast<std::string>(input));
+        return parse_xml(Bytes::from_python_bytes(py::reinterpret_borrow<py::bytes>(input)));
     throw Error(ErrorCode::type, "expected XMLValue, bytes, or str");
 }
 
@@ -340,6 +388,20 @@ node_text(xmlNode* node) {
     check_entity_context(node, false);
     XmlString content(xmlNodeGetContent(node));
     return content ? chars(content.get()) : "";
+}
+
+void
+append_text(std::string& out, xmlNode* node) {
+    if ((node->type == XML_ELEMENT_NODE || node->type == XML_ATTRIBUTE_NODE)
+        && node->children
+        && !node->children->next
+        && (node->children->type == XML_TEXT_NODE
+            || node->children->type == XML_CDATA_SECTION_NODE))
+        node = node->children;
+    if ((node->type == XML_TEXT_NODE || node->type == XML_CDATA_SECTION_NODE) && node->content)
+        out += chars(node->content);
+    else
+        out += node_text(node);
 }
 
 xmlNode*
@@ -421,6 +483,16 @@ clone_active(const XmlResult& result) {
     return {std::move(doc), false};
 }
 
+NativeDocument
+XMLValue::clone() const {
+    // When the source has only been validated, the newly built tree
+    // already belongs exclusively to this edit.
+    if (auto raw = plain_source())
+        return parse_xml_result(*raw).tree;
+    const auto lock = state_.tree.doc.lock();
+    return clone_active(state_);
+}
+
 std::string
 dump(const NativeDocument& tree) {
     XmlBuffer buf(xmlBufferCreate(), xmlBufferFree);
@@ -449,8 +521,9 @@ dump(const NativeDocument& tree) {
 
 std::string
 XMLValue::serialize() const {
+    const auto& result = state_;
     if (result.original)
-        return *result.original;
+        return std::string(result.original->view());
     const auto lock = result.tree.doc.lock();
     if (!result.selection)
         return dump(result.tree);
@@ -541,18 +614,18 @@ std::string
 text_operand(const Value& value) {
     std::string output;
     if (auto* text = std::get_if<Utf8>(&value))
-        output = text->data();
+        output = text->view();
     else if (auto* raw = std::get_if<Bytes>(&value))
-        output = raw->data();
+        output = raw->view();
     else if (
         auto* fmt = std::get_if<std::shared_ptr<const FormatValue>>(&value);
         fmt && (*fmt)->kind() == Kind::xml
     ) {
-        const auto& result = xml_value(value).result;
+        const auto& result = xml_value(value).result();
         const auto lock = result.tree.doc.lock();
         for (auto* node : active_nodes(result)) {
             if (copyable(node))
-                output += node_text(node);
+                append_text(output, node);
         }
     } else {
         output = serialize(value);
@@ -565,7 +638,7 @@ void
 add_operand(xmlNode* parent, const Value& value, bool prepend = false) {
     auto* fmt = std::get_if<std::shared_ptr<const FormatValue>>(&value);
     if (fmt && (*fmt)->kind() == Kind::xml) {
-        const auto& result = xml_value(value).result;
+        const auto& result = xml_value(value).result();
         const auto lock = result.tree.doc.lock();
         copy_active(parent, result, prepend);
     } else {
@@ -663,6 +736,23 @@ xpath_namespace(Context& context, const xmlChar* prefix, const xmlChar* uri) {
 void
 xpath_error(void*, const xmlError*) {}
 
+// Distinct contexts own disjoint child and attribute sets. Nested
+// contexts can still interleave; the caller sorts the merged set.
+void
+named_step(std::vector<xmlNode*>& nodes, xmlNode* root, const xmlChar* name, bool attribute) {
+    if (attribute) {
+        for (auto* a = root->properties; a; a = a->next) {
+            if ((!a->ns || !a->ns->prefix) && xmlStrEqual(a->name, name))
+                nodes.push_back(reinterpret_cast<xmlNode*>(a));
+        }
+    } else {
+        for (auto* child = root->children; child; child = child->next) {
+            if (child->type == XML_ELEMENT_NODE && !child->ns && xmlStrEqual(child->name, name))
+                nodes.push_back(child);
+        }
+    }
+}
+
 std::vector<xmlNode*>
 xpath_nodes(const XmlResult& source, const std::string& expression, const Namespaces& namespaces) {
     auto* doc = source.tree.doc.get();
@@ -689,6 +779,16 @@ xpath_nodes(const XmlResult& source, const std::string& expression, const Namesp
         if (roots.empty())
             roots.push_back(doc_node(doc));
     }
+    const bool attribute = expression.front() == '@';
+    const auto* name = bytes(expression) + attribute;
+    const bool simple =
+        roots.size() > 1
+        && namespaces.empty()
+        && !doc->intSubset
+        && xmlValidateNCName(name, 0) == 0
+        && std::ranges::all_of(roots, [](auto* root) { return root->type == XML_ELEMENT_NODE; });
+    if (simple)
+        nodes.reserve(roots.size());
     for (auto* root : roots) {
         xmlXPathRegisteredNsCleanup(context.get());
         auto* scope = root->type == XML_ATTRIBUTE_NODE ? root->parent : root;
@@ -703,6 +803,10 @@ xpath_nodes(const XmlResult& source, const std::string& expression, const Namesp
                 throw Error(ErrorCode::operation, "invalid XPath namespace mapping");
             xpath_namespace(context, bytes(prefix), bytes(uri));
         }
+        if (simple) {
+            named_step(nodes, root, name, attribute);
+            continue;
+        }
         context->node = root;
         XPath matches(xmlXPathCompiledEval(compiled.get(), context.get()), xmlXPathFreeObject);
         if (!matches)
@@ -712,7 +816,8 @@ xpath_nodes(const XmlResult& source, const std::string& expression, const Namesp
         auto set = matches->nodesetval;
         if (!set)
             continue;
-        xmlXPathNodeSetSort(set);
+        if (roots.size() == 1)
+            xmlXPathNodeSetSort(set);
         for (int i = 0; i < set->nodeNr; ++i) {
             auto* node = set->nodeTab[i];
             if (node->type == XML_NAMESPACE_DECL)
@@ -727,12 +832,13 @@ xpath_nodes(const XmlResult& source, const std::string& expression, const Namesp
             }
         }
     }
-    // The order from each individual context is already document order.
-    // Merge overlapping context results into one ordered selection.
-    if (roots.size() > 1)
-        std::ranges::stable_sort(nodes, [](auto* a, auto* b) {
-            return xmlXPathCmpNodes(a, b) == 1;
-        });
+    if (roots.size() > 1) {
+        // Borrow the vector as a node set. libxml's adaptive sort recognizes
+        // ordered runs; comparing distant siblings in reverse scans the list.
+        const auto count = size_int(nodes.size());
+        xmlNodeSet merged{count, count, nodes.data()};
+        xmlXPathNodeSetSort(&merged);
+    }
     return nodes;
 }
 
@@ -742,8 +848,8 @@ xml_node(const XML& source, std::string name, Kind kind, Fn fn) {
     auto root = source.node;
     return make_node(std::move(name), kind, {root}, [root, fn = std::move(fn)](Session& session) {
         auto value = session.eval(root);
-        const auto& result = xml_value(value).result;
         py::gil_scoped_release release;
+        const auto& result = xml_value(value).result();
         const auto lock = result.tree.doc.lock();
         return fn(result);
     });
@@ -762,10 +868,8 @@ modify(const XML& source, std::string name, py::object operand, Fn fn) {
         [root, operand = std::move(operand), fn = std::move(fn)](Session& session) {
             auto value = session.eval(root);
             auto tree = [&] {
-                const auto& result = xml_value(value).result;
                 py::gil_scoped_release release;
-                const auto lock = result.tree.doc.lock();
-                return clone_active(result);
+                return xml_value(value).clone();
             }();
             fn(tree, session, operand);
             return tree_value(std::move(tree));
@@ -977,7 +1081,7 @@ literal_source(py::object source) {
 
 py::bytes
 xml_source_bytes(const XMLValue& value) {
-    return py::bytes(value.serialize());
+    return value.serialize_bytes().to_bytes();
 }
 
 XML
@@ -1014,24 +1118,51 @@ children_source(const XML& self, std::optional<std::string> name) {
     ));
 }
 
+// XML 1.0 section 2.11: normalize CRLF and bare CR before exposing text.
+void
+append_content(std::string& out, std::string_view text) {
+    for (auto cr = text.find('\r'); cr != text.npos; cr = text.find('\r')) {
+        out += text.substr(0, cr);
+        out += '\n';
+        text.remove_prefix(cr + 1);
+        if (text.starts_with('\n'))
+            text.remove_prefix(1);
+    }
+    out += text;
+}
+
+Utf8
+XMLValue::text(std::string_view separator) const {
+    std::string out;
+    // The recognized document has a single root and no references.
+    if (auto raw = plain_source()) {
+        PlainXml(*raw).scan([&](auto text) { append_content(out, text); });
+        return Utf8{std::move(out)};
+    }
+    const auto lock = state_.tree.doc.lock();
+    bool first = true;
+    for (auto* node : active_nodes(state_)) {
+        if (node->type == XML_COMMENT_NODE || node->type == XML_PI_NODE || !copyable(node))
+            continue;
+        if (!first)
+            out += separator;
+        append_text(out, node);
+        first = false;
+    }
+    return Utf8{std::move(out)};
+}
+
 Text
 text_source(const XML& self, std::string separator) {
-    return Text(xml_node(
-        self,
+    auto root = self.node;
+    return Text(make_node(
         "xml.text",
         Kind::text,
-        [separator = std::move(separator)](const XmlResult& source) -> Value {
-            std::string out;
-            bool first = true;
-            for (auto* node : active_nodes(source)) {
-                if (node->type == XML_COMMENT_NODE || node->type == XML_PI_NODE || !copyable(node))
-                    continue;
-                if (!first)
-                    out += separator;
-                out += node_text(node);
-                first = false;
-            }
-            return Utf8{std::move(out)};
+        {root},
+        [root, separator = std::move(separator)](Session& session) -> Value {
+            auto value = session.eval(root);
+            py::gil_scoped_release release;
+            return xml_value(value).text(separator);
         }
     ));
 }
@@ -1201,7 +1332,7 @@ serialize_source(const XML& self) {
     auto root = self.node;
     return Literal(
         make_node("xml.serialize", Kind::literal, {root}, [root](Session& session) -> Value {
-            return Bytes{serialize(session.eval(root))};
+            return session.serialize_bytes(session.eval(root));
         })
     );
 }
@@ -1210,7 +1341,7 @@ serialize_source(const XML& self) {
 
 std::string
 xml_squish(std::string_view source, std::string_view policy) {
-    auto parsed = parse_xml_result(source, false);
+    auto parsed = parse_xml_result(source);
     if (policy == "preserve")
         return std::string(source);
     strip_element_whitespace(parsed.tree, heuristic_policy(policy));

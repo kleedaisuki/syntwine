@@ -1,119 +1,58 @@
 #include "syntwine/detail/formats/markdown.hpp"
-#include "syntwine/detail/platform/utf8.hpp"
 #include "syntwine/detail/telemetry/telemetry.hpp"
 
 #include <cmark.h>
+#include <parser.h>
 
 #include <algorithm>
+#include <bit>
+#include <cstdint>
 #include <limits>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
+
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 namespace syntwine {
 namespace {
 
 using Tree = std::unique_ptr<cmark_node, decltype(&cmark_node_free)>;
 
-Tree
-parse_tree(std::string_view source) {
-    Tree result(
-        cmark_parse_document(source.data(), source.size(), CMARK_OPT_DEFAULT),
-        cmark_node_free
-    );
-    if (!result)
-        throw Error(ErrorCode::parse, "could not parse CommonMark");
-    return result;
-}
+enum class Projection { blocks, outline, all };
 
-class MarkdownValue final : public FormatValue, public std::enable_shared_from_this<MarkdownValue> {
-public:
-    explicit MarkdownValue(std::string source)
-        : source_(std::move(source)) {}
-
-    Kind
-    kind() const noexcept override {
-        return Kind::md;
-    }
-
-    std::string
-    serialize() const override {
-        return source_;
-    }
-
-    py::object to_python() const override;
-
-    const std::string&
-    source() const noexcept {
-        return source_;
-    }
-
-    cmark_node*
-    tree(Session* session = nullptr) const {
-        std::call_once(once_, [&] {
-            auto* trace = session ? session->trace() : nullptr;
-            auto* node = trace ? session->active() : nullptr;
-            telemetry::Span span(
-                trace,
-                "parse.md",
-                telemetry::Level::operations,
-                node ? node->id : 0,
-                node ? std::string_view(node->source_id) : "",
-                node ? std::string_view(node->name) : ""
-            );
-            if (trace)
-                span.input_bytes(source_.size());
-            tree_ = parse_tree(source_);
-        });
-        return tree_.get();
-    }
-
-private:
-    std::string source_;
-    mutable std::once_flag once_;
-    mutable Tree tree_{nullptr, cmark_node_free};
+struct Syntax {
+    Tree tree{nullptr, cmark_node_free};
+    bool complete = true;
 };
-
-using MarkdownPtr = std::shared_ptr<MarkdownValue>;
-
-py::object
-MarkdownValue::to_python() const {
-    return py::cast(std::const_pointer_cast<MarkdownValue>(shared_from_this()));
-}
-
-const MarkdownValue&
-markdown(const Value& value) {
-    return static_cast<const MarkdownValue&>(*std::get<std::shared_ptr<const FormatValue>>(value));
-}
-
-Value
-markdown_value(std::string source) {
-    return std::make_shared<MarkdownValue>(std::move(source));
-}
-
-Value
-parse_markdown(std::string_view source) {
-    py::gil_scoped_release release;
-    if (!utf8_characters(source))
-        throw Error(ErrorCode::decode, "Markdown source must be UTF-8");
-    return markdown_value(std::string(source));
-}
-
-Value
-markdown_from_python(py::handle object) {
-    if (py::isinstance<MarkdownValue>(object))
-        return py::cast<MarkdownPtr>(object);
-    if (py::isinstance<py::str>(object)) {
-        auto text = from_python(object, Kind::text);
-        return markdown_value(std::get<Utf8>(text).data());
-    }
-    throw Error(ErrorCode::type, "expected MarkdownValue or str");
-}
 
 bool
 blank(std::string_view line) {
     return line.find_first_not_of(" \t\r\n") == std::string_view::npos;
 }
+
+#if defined(__SSE2__) || defined(_M_X64)
+struct LineChunk {
+    // The byte after the chunk disambiguates a final CR from the start of CRLF.
+    explicit LineChunk(const char* data) {
+        const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data));
+        const auto next = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + 1));
+        auto is = [&](char ch) { return _mm_cmpeq_epi8(bytes, _mm_set1_epi8(ch)); };
+        const auto cr = is('\r'), lf = is('\n');
+        const auto next_lf = _mm_cmpeq_epi8(next, _mm_set1_epi8('\n'));
+        const auto breaks = _mm_or_si128(lf, _mm_andnot_si128(next_lf, cr));
+        // A control byte can only admit an extra candidate. The block walk
+        // checks the original gap with blank() before it removes anything.
+        const auto blanks = _mm_cmpeq_epi8(bytes, _mm_min_epu8(bytes, _mm_set1_epi8(' ')));
+        endings = static_cast<unsigned>(_mm_movemask_epi8(breaks));
+        spaces = static_cast<unsigned>(_mm_movemask_epi8(blanks));
+    }
+
+    unsigned endings, spaces;
+};
+#endif
 
 struct Lines {
     std::string_view source;
@@ -122,7 +61,15 @@ struct Lines {
     explicit Lines(std::string_view source)
         : source(source),
           starts{0} {
-        for (std::size_t p = 0; p < source.size(); ++p) {
+        std::size_t p = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+        for (; source.size() - p > 16; p += 16) {
+            auto ends = LineChunk(source.data() + p).endings;
+            for (; ends; ends &= ends - 1)
+                starts.push_back(p + std::countr_zero(ends) + 1);
+        }
+#endif
+        for (; p < source.size(); ++p) {
             if (source[p] != '\r' && source[p] != '\n')
                 continue;
             if (source[p] == '\r' && p + 1 < source.size() && source[p + 1] == '\n')
@@ -150,7 +97,9 @@ trim_inline(std::string_view text) {
     return text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
 }
 
-template <class Fn>
+enum class Walk { tree, blocks };
+
+template <Walk mode = Walk::tree, class Fn>
 void
 walk(cmark_node* root, Fn fn) {
     std::unique_ptr<cmark_iter, decltype(&cmark_iter_free)> iter(
@@ -159,10 +108,280 @@ walk(cmark_node* root, Fn fn) {
     );
     for (auto event = cmark_iter_next(iter.get()); event != CMARK_EVENT_DONE;
          event = cmark_iter_next(iter.get())) {
-        if (event == CMARK_EVENT_ENTER)
-            fn(cmark_iter_get_node(iter.get()));
+        if (event != CMARK_EVENT_ENTER)
+            continue;
+        auto* node = cmark_iter_get_node(iter.get());
+        fn(node);
+        if constexpr (mode == Walk::blocks) {
+            const auto type = cmark_node_get_type(node);
+            if (type == CMARK_NODE_PARAGRAPH || type == CMARK_NODE_HEADING)
+                cmark_iter_reset(iter.get(), node, CMARK_EVENT_EXIT);
+        }
     }
 }
+
+Syntax
+complete_tree(std::string_view source) {
+    Tree tree(
+        cmark_parse_document(source.data(), source.size(), CMARK_OPT_DEFAULT),
+        cmark_node_free
+    );
+    if (!tree)
+        throw Error(ErrorCode::parse, "could not parse CommonMark");
+    return {std::move(tree)};
+}
+
+bool
+list_marker(char ch) {
+    return ch == '-' || ch == '+' || ch == '*' || (ch >= '0' && ch <= '9');
+}
+
+bool
+may_span_blank(std::string_view text) {
+    if (text.front() != '<')
+        return text.starts_with("~~~") || text.starts_with("```");
+    // Only HTML block types 1–5 can continue after a blank (CommonMark §4.6).
+    return text.size() > 1
+           && std::string_view("!?pPsStT").contains(text[1])
+           && !(text.starts_with("<!--") && text.find("-->", 4) != std::string_view::npos);
+}
+
+// An isolated, flush-left fence with no possible intermediate closer
+// contains neither headings nor gaps between top-level blocks.
+bool
+isolated_fence(const Lines& lines, std::size_t first, std::size_t stop) {
+    if (stop - first < 3 || stop == lines.starts.size())
+        return false;
+    const auto opening = lines.line(first);
+    const auto marker = opening.substr(0, 3);
+    if ((marker != "```" && marker != "~~~")
+        || opening.find(marker.front(), 3) != std::string_view::npos)
+        return false;
+    const auto closing = lines.line(stop - 2);
+    if (!closing.starts_with(marker) || !blank(closing.substr(3)))
+        return false;
+    const auto body = lines.at(first + 1);
+    return !lines.source.substr(body, lines.at(stop - 2) - body).contains(marker);
+}
+
+// A single blank followed by an unindented, non-list block resets every
+// container except top-level fences and HTML. Keep their possible openers
+// and let cmark extend each window until all its containers have closed.
+bool
+feed_windows(cmark_parser* parser, const Lines& lines, Projection projection) {
+    std::size_t first = 0, blanks = 0;
+    bool skipped = false, needed = lines.source.starts_with("\xef\xbb\xbf");
+    auto flush = [&](std::size_t stop) {
+        const auto* last = parser->root->last_child;
+        if ((last && (last->flags & CMARK_NODE__OPEN))
+            || (needed && !isolated_fence(lines, first, stop))) {
+            parser->line_number = static_cast<int>(first);
+            auto input = lines.source.substr(lines.at(first), lines.at(stop) - lines.at(first));
+            cmark_parser_feed(parser, input.data(), input.size());
+        } else {
+            skipped = true;
+        }
+        first = stop;
+        needed = false;
+    };
+    for (std::size_t i = 0; i < lines.starts.size(); ++i) {
+        auto text = lines.line(i);
+        std::size_t indent = 0;
+        while (indent < text.size() && (text[indent] == ' ' || text[indent] == '\t'))
+            ++indent;
+        text.remove_prefix(indent);
+        if (text.empty() || text.front() == '\r' || text.front() == '\n') {
+            if (++blanks == 2 && projection == Projection::blocks)
+                needed = true;
+            continue;
+        }
+        const auto ch = text.front();
+        if (blanks == 1 && !indent && !list_marker(ch) && ch != '>')
+            flush(i);
+        blanks = 0;
+        if (may_span_blank(text))
+            needed = true;
+        if (projection == Projection::outline
+            && (list_marker(ch) || ch == '>' || ch == '#' || ch == '=' || ch == '['))
+            needed = true;
+    }
+    flush(lines.starts.size());
+    return skipped;
+}
+
+Syntax
+project_tree(const Lines& lines, Projection projection) {
+    static_assert(CMARK_VERSION == ((31 << 8) | 2));
+    std::unique_ptr<cmark_parser, decltype(&cmark_parser_free)> parser(
+        cmark_parser_new(CMARK_OPT_DEFAULT),
+        cmark_parser_free
+    );
+    bool pruned = feed_windows(parser.get(), lines, projection);
+    // cmark 0.31.2 resolves reference definitions while closing blocks.
+    // Only the inline pass reads the remaining length. Leave open blocks
+    // to finish normally, and retain every pointer for cmark to release.
+    walk(parser->root, [&](cmark_node* node) {
+        if (!node->len || (node->flags & CMARK_NODE__OPEN))
+            return;
+        if (node->type == CMARK_NODE_PARAGRAPH
+            || (projection == Projection::blocks && node->type == CMARK_NODE_HEADING)) {
+            node->len = 0;
+            pruned = true;
+        }
+    });
+    parser->total_size = static_cast<unsigned>(
+        std::min<std::size_t>(lines.source.size(), std::numeric_limits<unsigned>::max())
+    );
+    Tree tree(cmark_parser_finish(parser.get()), cmark_node_free);
+    // Paragraph links and heading links spend a common expansion budget.
+    // If a remaining inline used it, replay in the original document order.
+    if (projection == Projection::outline && pruned && parser->refmap->ref_size) {
+        tree.reset();
+        parser.reset();
+        return complete_tree(lines.source);
+    }
+    return {std::move(tree), !pruned};
+}
+
+using Section = std::pair<std::size_t, std::size_t>;
+using SectionIndex = std::unordered_map<std::string, std::vector<Section>>;
+
+struct Parsed {
+    explicit Parsed(std::string_view text, Projection projection)
+        : primary(
+              projection == Projection::all || text.size() < 128
+                  ? complete_tree(text)
+                  : project_tree(lines(text), projection)
+          ) {}
+
+    const Lines&
+    lines(std::string_view text) {
+        std::call_once(lines_once, [&] { index = std::make_unique<Lines>(text); });
+        return *index;
+    }
+
+    std::once_flag lines_once, links_once, sections_once;
+    std::unique_ptr<Lines> index;
+    Syntax primary;
+    Tree links{nullptr, cmark_node_free};
+    std::unique_ptr<const SectionIndex> sections;
+};
+
+class MarkdownValue final : public FormatValue, public std::enable_shared_from_this<MarkdownValue> {
+public:
+    explicit MarkdownValue(Bytes source)
+        : source_(std::move(source)) {}
+
+    Kind
+    kind() const noexcept override {
+        return Kind::md;
+    }
+
+    std::string
+    serialize() const override {
+        return std::string(source());
+    }
+
+    Bytes
+    serialize_bytes() const override {
+        return source_;
+    }
+
+    py::object to_python() const override;
+
+    std::string_view
+    source() const {
+        return source_.view();
+    }
+
+    Section find_section(const std::string& title, std::ptrdiff_t occurrence) const;
+
+    cmark_node*
+    tree(Session* session = nullptr, Projection projection = Projection::outline) const {
+        auto parse = [&](auto fn) {
+            auto* trace = session ? session->trace() : nullptr;
+            auto* node = trace ? session->active() : nullptr;
+            telemetry::Span span(
+                trace,
+                "parse.md",
+                telemetry::Level::operations,
+                node ? node->id : 0,
+                node ? std::string_view(node->source_id) : "",
+                node ? std::string_view(node->name) : ""
+            );
+            if (trace)
+                span.input_bytes(source_.size());
+            return fn(source());
+        };
+        std::call_once(once_, [&] {
+            parsed_ = parse([&](auto text) { return std::make_unique<Parsed>(text, projection); });
+        });
+        if (projection != Projection::all || parsed_->primary.complete)
+            return parsed_->primary.tree.get();
+        // Published outlines can be read concurrently. A link query needs
+        // paragraph children, so keep its expanded tree separate.
+        std::call_once(parsed_->links_once, [&] { parsed_->links = parse(complete_tree).tree; });
+        return parsed_->links.get();
+    }
+
+    const Lines&
+    lines() const {
+        (void)tree();
+        return parsed_->lines(source());
+    }
+
+private:
+    Bytes source_;
+    mutable std::once_flag once_;
+    mutable std::unique_ptr<Parsed> parsed_;
+};
+
+using MarkdownPtr = std::shared_ptr<MarkdownValue>;
+
+py::object
+MarkdownValue::to_python() const {
+    // A Python callback can retain this value beyond the owning evaluation.
+    (void)source_.view();
+    return py::cast(std::const_pointer_cast<MarkdownValue>(shared_from_this()));
+}
+
+const MarkdownValue&
+markdown(const Value& value) {
+    return static_cast<const MarkdownValue&>(*std::get<std::shared_ptr<const FormatValue>>(value));
+}
+
+Value
+markdown_value(std::string source) {
+    return std::make_shared<MarkdownValue>(Bytes{std::move(source)});
+}
+
+Value
+parse_markdown(const Bytes& source) {
+    py::gil_scoped_release release;
+    if (!source.characters())
+        throw Error(ErrorCode::decode, "Markdown source must be UTF-8");
+    return std::make_shared<MarkdownValue>(source);
+}
+
+Value
+markdown_from_python(py::handle object) {
+    if (py::isinstance<MarkdownValue>(object))
+        return py::cast<MarkdownPtr>(object);
+    if (py::isinstance<py::str>(object)) {
+        auto text = from_python(object, Kind::text);
+        return std::make_shared<MarkdownValue>(Bytes{std::get<Utf8>(text)});
+    }
+    throw Error(ErrorCode::type, "expected MarkdownValue or str");
+}
+
+struct MarkdownLeaf {
+    py::str source;
+
+    Value
+    operator()(Session&) const {
+        return markdown_from_python(source);
+    }
+};
 
 std::string
 label(cmark_node* root) {
@@ -196,7 +415,7 @@ std::vector<Heading>
 headings(const MarkdownValue& value) {
     std::vector<Heading> result;
     auto tree = value.tree();
-    walk(tree, [&](cmark_node* node) {
+    walk<Walk::blocks>(tree, [&](cmark_node* node) {
         if (cmark_node_get_type(node) != CMARK_NODE_HEADING)
             return;
         auto parent = cmark_node_parent(node);
@@ -220,21 +439,25 @@ headings(const MarkdownValue& value) {
     return result;
 }
 
-std::pair<std::size_t, std::size_t>
-find_section(const MarkdownValue& value, std::string_view title, std::ptrdiff_t occurrence) {
-    const auto entries = headings(value);
-    std::vector<const Heading*> matches;
-    for (const auto& heading : entries) {
-        if (heading.title == title)
-            matches.push_back(&heading);
-    }
+Section
+MarkdownValue::find_section(const std::string& title, std::ptrdiff_t occurrence) const {
+    const auto& lines = this->lines();
+    std::call_once(parsed_->sections_once, [&] {
+        auto index = std::make_unique<SectionIndex>();
+        for (auto& heading : headings(*this))
+            (*index)[std::move(heading.title)].emplace_back(
+                lines.at(heading.first_line),
+                lines.at(heading.section_end)
+            );
+        parsed_->sections = std::move(index);
+    });
+    const auto found = parsed_->sections->find(title);
+    const auto count = found == parsed_->sections->end() ? 0 : found->second.size();
     if (occurrence < 0)
-        occurrence += static_cast<std::ptrdiff_t>(matches.size());
-    if (occurrence < 0 || static_cast<std::size_t>(occurrence) >= matches.size())
-        throw Error(ErrorCode::operation, "Markdown section not found: " + std::string(title));
-    auto& found = *matches[static_cast<std::size_t>(occurrence)];
-    Lines lines(value.source());
-    return {lines.at(found.first_line), lines.at(found.section_end)};
+        occurrence += static_cast<std::ptrdiff_t>(count);
+    if (occurrence < 0 || static_cast<std::size_t>(occurrence) >= count)
+        throw Error(ErrorCode::operation, "Markdown section not found: " + title);
+    return found->second[static_cast<std::size_t>(occurrence)];
 }
 
 std::string_view
@@ -358,11 +581,10 @@ shift_heading(const Heading& heading, const Lines& lines, int level) {
     return Edit{lines.at(start) + marker, lines.at(end_line + 1), std::move(replacement)};
 }
 
-std::string
+Bytes
 shift_headings(const MarkdownValue& value, int levels) {
-    const auto& source = value.source();
     const auto entries = headings(value);
-    Lines lines(source);
+    const auto& lines = value.lines();
     std::string output;
     std::size_t from = 0;
     for (const auto& heading : entries) {
@@ -372,28 +594,24 @@ shift_headings(const MarkdownValue& value, int levels) {
         auto edit = shift_heading(heading, lines, level);
         if (!edit)
             continue;
+        if (!from)
+            output.reserve(lines.source.size());
         output += lines.source.substr(from, edit->first - from);
         output += edit->replacement;
         from = edit->last;
     }
     if (!from)
-        return source;
+        return value.serialize_bytes();
     output += lines.source.substr(from);
-    return output;
+    return Bytes(std::move(output));
 }
 
-void
-append_block(std::string& left, std::string_view right) {
-    if (left.empty() || right.empty()) {
-        left += right;
-        return;
-    }
-
+std::optional<Bytes>
+block_gap(std::string_view left, std::string_view right) {
     const auto original_right = right;
     auto ending = line_ending(left);
     auto trailing = ending.empty() ? 0 : 1;
-    if (!ending.empty()
-        && !line_ending(std::string_view(left).substr(0, left.size() - ending.size())).empty())
+    if (!ending.empty() && !line_ending(left.substr(0, left.size() - ending.size())).empty())
         ++trailing;
     while (trailing < 2 && !right.empty()) {
         auto begin = right.starts_with("\r\n")
@@ -404,77 +622,122 @@ append_block(std::string& left, std::string_view right) {
         ++trailing;
         if (ending.empty())
             ending = right.substr(0, begin);
-        right = std::string_view(right.data() + begin, right.size() - begin);
-        // Preserve the caller's bytes; only the inspection view moves.
+        right.remove_prefix(begin);
     }
     auto missing = 2 - trailing;
     if (ending.empty() || ending == "\r")
         ending = ending == "\r" ? "\r\n" : "\n";
     if (left.back() == '\r' && original_right.front() == '\n')
         missing = std::max(1, missing + 1);
-    for (auto i = 0; i < missing; ++i)
-        left += ending;
-    left += original_right;
+    if (!missing)
+        return std::nullopt;
+    static const Bytes lf("\n", 1), crlf("\r\n", 2), paragraph("\n\n", 2), pair("\r\n\r\n", 4);
+    if (ending == "\n")
+        return missing == 1 ? lf : paragraph;
+    return missing == 1 ? crlf : pair;
+}
+
+void
+append_block(std::vector<Bytes>& parts, Bytes block) {
+    if (!block.size())
+        return;
+    if (!parts.empty()) {
+        // Two line endings occupy at most four bytes. A CRLF can straddle
+        // two fragments, including a separator inserted by the previous edit.
+        constexpr std::size_t width = 4;
+        std::string tail;
+        for (auto i = parts.rbegin(); i != parts.rend() && tail.size() < width; ++i)
+            tail.insert(0, i->edge(Edge::suffix, width - tail.size()));
+        if (auto gap = block_gap(tail, block.edge(Edge::prefix, width)))
+            parts.push_back(std::move(*gap));
+    }
+    parts.push_back(std::move(block));
 }
 
 template <class Fn>
 NodePtr
-md_node(const MD& source, std::string name, Kind type, Fn fn, bool structural = true) {
+md_node(
+    const MD& source,
+    std::string name,
+    Kind type,
+    Fn fn,
+    Projection projection = Projection::outline
+) {
     auto root = source.node;
     return make_node(
         std::move(name),
         type,
         {root},
-        [root, structural, fn = std::move(fn)](Session& session) {
+        [root, fn = std::move(fn), projection](Session& session) {
             auto value = session.eval(root);
             const auto& md = markdown(value);
-            if (structural) {
+            {
                 py::gil_scoped_release release;
-                (void)md.tree(&session);
+                (void)md.tree(&session, projection);
             }
             return fn(md);
         }
     );
 }
 
-std::string
-operand_text(Session& session, py::handle input) {
-    auto value = session.resolve(input);
+Bytes
+operand_text(Session& session, const Value& value) {
     if (auto text = std::get_if<Utf8>(&value))
-        return text->data();
-    return std::get<Utf8>(parse(Kind::text, serialize(value))).data();
+        return Bytes(*text);
+    if (auto fmt = std::get_if<std::shared_ptr<const FormatValue>>(&value);
+        fmt && (*fmt)->kind() == Kind::md)
+        return (*fmt)->serialize_bytes();
+    return Bytes(std::get<Utf8>(parse(Kind::text, session.serialize_bytes(value))));
 }
 
 MD
 append_content(const MD& source, py::args fragments, bool prepend) {
-    auto deps = dependencies(fragments);
-    auto root = source.node;
-    deps.insert(deps.begin(), root);
+    std::vector<NodePtr> deps;
+    deps.reserve(fragments.size() + 1);
+    deps.push_back(source.node);
+    bool direct = true;
+    for (auto part : fragments) {
+        if (!py::isinstance<Source>(part)) {
+            direct = false;
+            deps = dependencies(fragments);
+            deps.insert(deps.begin(), source.node);
+            break;
+        }
+        deps.push_back(py::cast<const Source&>(part).node);
+    }
     return MD(make_node(
         prepend ? "md.prepend" : "md.append",
         Kind::md,
         std::move(deps),
-        [root, fragments = py::tuple(fragments), prepend](Session& session) -> Value {
-            auto base = session.eval(root);
-            std::string out = prepend ? std::string{} : markdown(base).source();
-            for (auto fragment : fragments)
-                append_block(out, operand_text(session, fragment));
+        [direct, fragments = py::tuple(fragments), prepend](Session& session) -> Value {
+            const auto& operands = session.active()->dependencies;
+            auto base = markdown(session.eval(operands.front())).serialize_bytes();
+            std::vector<Bytes> parts;
+            parts.reserve(1 + 2 * fragments.size());
+            if (!prepend)
+                append_block(parts, std::move(base));
+            for (std::size_t i = 0; i < fragments.size(); ++i) {
+                auto value = direct ? session.eval(operands[i + 1]) : session.resolve(fragments[i]);
+                append_block(parts, operand_text(session, value));
+            }
             if (prepend)
-                append_block(out, markdown(base).source());
-            return markdown_value(std::move(out));
+                append_block(parts, std::move(base));
+            return std::make_shared<MarkdownValue>(join_bytes(std::move(parts), std::nullopt));
         }
     ));
 }
 
 void
-append_line(std::string& output, std::string_view source) {
-    if (!output.empty()
-        && !source.empty()
-        && line_ending(output).empty()
-        && source.front() != '\n'
-        && source.front() != '\r')
-        output += '\n';
-    output += source;
+append_line(std::vector<Bytes>& parts, Bytes line) {
+    if (!line.size())
+        return;
+    if (!parts.empty()
+        && line_ending(parts.back().edge(Edge::suffix, 1)).empty()
+        && line_ending(line.edge(Edge::prefix, 1)).empty()) {
+        static const Bytes lf("\n", 1);
+        parts.push_back(lf);
+    }
+    parts.push_back(std::move(line));
 }
 
 enum class SectionEdit { before, after, replace, remove };
@@ -503,22 +766,26 @@ edit_section(
             auto [first, last] = [&] {
                 py::gil_scoped_release release;
                 (void)value.tree(&session);
-                return find_section(value, title, occurrence);
+                return value.find_section(title, occurrence);
             }();
             if (edit == SectionEdit::before)
                 last = first;
             if (edit == SectionEdit::after)
                 first = last;
 
-            const std::string_view text = value.source();
-            std::string output(text.substr(0, first));
-            if (edit == SectionEdit::remove)
-                output += text.substr(last);
-            else {
-                append_line(output, operand_text(session, content));
-                append_line(output, text.substr(last));
+            const auto text = value.serialize_bytes();
+            std::vector<Bytes> parts;
+            parts.reserve(5);
+            if (first)
+                parts.push_back(text.slice(0, first));
+            auto suffix = text.slice(last, text.size() - last);
+            if (edit == SectionEdit::remove) {
+                parts.push_back(std::move(suffix));
+            } else {
+                append_line(parts, operand_text(session, session.resolve(content)));
+                append_line(parts, std::move(suffix));
             }
-            return markdown_value(std::move(output));
+            return std::make_shared<MarkdownValue>(join_bytes(std::move(parts), std::nullopt));
         }
     ));
 }
@@ -530,9 +797,7 @@ heading_details(const MarkdownValue& value, bool sections) {
         return headings(value);
     }();
     py::list result;
-    std::optional<Lines> lines;
-    if (sections)
-        lines.emplace(value.source());
+    const auto* lines = sections ? &value.lines() : nullptr;
     for (const auto& heading : entries) {
         py::dict entry;
         entry["title"] = heading.title;
@@ -551,7 +816,7 @@ heading_details(const MarkdownValue& value, bool sections) {
 Value
 link_details(const MarkdownValue& value) {
     py::list result;
-    walk(value.tree(), [&](cmark_node* node) {
+    walk(value.tree(nullptr, Projection::all), [&](cmark_node* node) {
         auto type = cmark_node_get_type(node);
         if (type != CMARK_NODE_LINK && type != CMARK_NODE_IMAGE)
             return;
@@ -565,14 +830,82 @@ link_details(const MarkdownValue& value) {
     return result;
 }
 
+#if defined(__SSE2__) || defined(_M_X64)
+// Three 16-byte chunks share one pair of carries. A fourth would
+// use every bit of the word, losing the carry out of its last byte.
+template <unsigned width>
+bool
+scan_gap(std::string_view& input, unsigned& first, unsigned& second) {
+    static_assert(width > 0 && width < 64 && width % 16 == 0);
+    while (input.size() > width) {
+        std::uint64_t endings = 0, spaces = 0;
+        for (unsigned shift = 0; shift < width; shift += 16) {
+            const LineChunk chunk(input.data() + shift);
+            endings |= std::uint64_t{chunk.endings} << shift;
+            spaces |= std::uint64_t{chunk.spaces} << shift;
+        }
+
+        // Adding a mark to a run of set bits carries to the next unset
+        // bit. Intersecting the sum with the marks drops the first mark
+        // in each run. Repeat to find third endings, carrying across chunks.
+        const auto once = spaces + endings + first;
+        const auto twice = spaces + (once & endings) + second;
+        if (twice & once & endings)
+            return true;
+        first = static_cast<unsigned>(once >> width);
+        second = static_cast<unsigned>(twice >> width);
+        input.remove_prefix(width);
+    }
+    return false;
+}
+#endif
+
+// Removing a line requires three line endings with only spaces and tabs
+// in between. This is a rejection filter: only CommonMark can authorize edits.
+bool
+has_blank_gap(std::string_view input) {
+    unsigned first = 0, second = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+    if (scan_gap<48>(input, first, second) || scan_gap<16>(input, first, second))
+        return true;
+#endif
+    auto endings = first + second;
+    bool previous_cr = false;
+    for (const char ch : input) {
+        if (ch == '\r' || ch == '\n') {
+            if (!(previous_cr && ch == '\n') && ++endings >= 3)
+                return true;
+        } else if (ch != ' ' && ch != '\t') {
+            endings = 0;
+        }
+        previous_cr = ch == '\r';
+    }
+    return false;
+}
+
+std::size_t
+fence_width(std::string_view contents, char marker) {
+    std::size_t width = 3;
+    auto next = contents.find(marker);
+    while (next != std::string_view::npos) {
+        auto end = next + 1;
+        while (end < contents.size() && contents[end] == marker)
+            ++end;
+        width = std::max(width, end - next + 1);
+        next = contents.find(marker, end);
+    }
+    return width;
+}
+
 } // namespace
 
-std::string
-markdown_squish(std::string_view source) {
-    if (!utf8_characters(source))
-        throw Error(ErrorCode::decode, "Markdown source must be UTF-8");
-    auto tree = parse_tree(source);
+Bytes
+markdown_squish(const Bytes& input) {
+    const std::string_view source = input.view();
+    if (!has_blank_gap(source))
+        return input;
     Lines lines(source);
+    auto tree = project_tree(lines, Projection::blocks).tree;
     std::string result;
     std::size_t emitted = 0;
 
@@ -587,13 +920,18 @@ markdown_squish(std::string_view source) {
             || !blank(source.substr(lines.at(start), lines.at(stop) - lines.at(start))))
             continue;
         const auto keep = lines.at(start + 1);
+        if (!emitted)
+            result.reserve(source.size());
         result += source.substr(emitted, keep - emitted);
         emitted = lines.at(stop);
     }
     if (emitted == 0)
-        return std::string(source);
+        return input;
     result += source.substr(emitted);
-    return result;
+    auto characters = input.characters();
+    if (characters)
+        *characters -= source.size() - result.size();
+    return Bytes{std::move(result), characters};
 }
 
 MD
@@ -606,23 +944,31 @@ markdown_codeblock(const Source& source, std::string language) {
         [root, language = std::move(language)](Session& session) {
             if (language.find_first_of("\r\n") != std::string::npos)
                 throw Error(ErrorCode::operation, "code block language must be on one line");
-            auto contents = serialize(session.eval(root));
+            const auto payload = session.serialize_bytes(session.eval(root));
             py::gil_scoped_release release;
-            if (!utf8_characters(contents))
+            if (!payload.characters())
                 throw Error(ErrorCode::decode, "Markdown code block source must be UTF-8");
-            auto fence_ch = language.find('`') == std::string::npos ? '`' : '~';
-            std::size_t longest = 2;
-            for (std::size_t i = 0, run = 0; i < contents.size(); ++i) {
-                run = contents[i] == fence_ch ? run + 1 : 0;
-                longest = std::max(longest, run);
-            }
-            std::string fence(longest + 1, fence_ch);
+            const auto contents = payload.view();
+            const auto marker = language.find('`') == std::string::npos ? '`' : '~';
+            const auto width = fence_width(contents, marker);
+            std::string block;
+            block.reserve(2 * width + language.size() + contents.size() + 4);
+            block.append(width, marker);
+            if (language.starts_with(marker))
+                block += ' ';
+            block.append(language).append("\n").append(contents);
             if (!contents.empty() && line_ending(contents).empty())
-                contents += '\n';
-            auto separator = !language.empty() && language.front() == fence_ch ? " " : "";
-            return markdown_value(fence + separator + language + '\n' + contents + fence + '\n');
+                block += '\n';
+            block.append(width, marker).append("\n");
+            return markdown_value(std::move(block));
         }
     ));
+}
+
+py::handle
+markdown_literal(const Node& node) {
+    const auto* leaf = node.compute.target<MarkdownLeaf>();
+    return leaf ? leaf->source.ptr() : nullptr;
 }
 
 void
@@ -639,9 +985,7 @@ bind_markdown(py::module_& module) {
                     "md.literal",
                     Kind::md,
                     {},
-                    [text = py::object(std::move(text))](Session&) {
-                        return markdown_from_python(text);
-                    },
+                    MarkdownLeaf{std::move(text)},
                     true,
                     {},
                     {},
@@ -659,8 +1003,10 @@ bind_markdown(py::module_& module) {
                     Kind::md,
                     [title = std::move(title), occurrence](const auto& value) {
                         py::gil_scoped_release release;
-                        const auto [first, last] = find_section(value, title, occurrence);
-                        return markdown_value(value.source().substr(first, last - first));
+                        const auto [first, last] = value.find_section(title, occurrence);
+                        return std::make_shared<MarkdownValue>(
+                            value.serialize_bytes().slice(first, last - first)
+                        );
                     }
                 ));
             },
@@ -688,7 +1034,7 @@ bind_markdown(py::module_& module) {
             [](const MD& self, int levels) {
                 return MD(md_node(self, "md.shift_headings", Kind::md, [levels](const auto& value) {
                     py::gil_scoped_release release;
-                    return markdown_value(shift_headings(value, levels));
+                    return std::make_shared<MarkdownValue>(shift_headings(value, levels));
                 }));
             },
             py::arg("levels")
@@ -771,16 +1117,17 @@ bind_markdown(py::module_& module) {
         .def(
             "links",
             [](const MD& self) {
-                return Source(md_node(self, "md.links", Kind::any, link_details));
+                return Source(md_node(self, "md.links", Kind::any, link_details, Projection::all));
             }
         )
         .def("render", [](const MD& self) {
-            return Text(md_node(
-                self,
+            return Text(make_node(
                 "md.render",
                 Kind::text,
-                [](const auto& value) -> Value { return Utf8{value.source()}; },
-                false
+                {self.node},
+                [root = self.node](Session& session) -> Value {
+                    return Utf8{session.serialize_bytes(session.eval(root))};
+                }
             ));
         });
 }

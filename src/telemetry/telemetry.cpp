@@ -1,3 +1,4 @@
+#include "syntwine/detail/bindings/dispatch.hpp"
 #include "syntwine/detail/platform/utf8.hpp"
 #include "syntwine/detail/telemetry/telemetry_internal.hpp"
 
@@ -8,9 +9,11 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <exception>
 #include <mutex>
 #include <random>
+#include <span>
 
 #ifndef _WIN32
 #include <unistd.h>
@@ -18,6 +21,41 @@
 
 namespace syntwine::telemetry {
 namespace py = pybind11;
+
+struct Config {
+    bool enabled, traces, metrics, events;
+    Level level;
+    double sample_rate;
+    bool include_content;
+    std::shared_ptr<Sink> sink;
+    std::size_t max_events, max_content_bytes;
+
+    bool
+    disabled() const noexcept {
+        return !enabled || sample_rate == 0;
+    }
+};
+
+struct Controls {
+    py::object context;
+    std::atomic<bool> has_context = false;
+    std::atomic<bool> recording = false;
+    mutable std::mutex global_mutex;
+    std::optional<Config> global;
+
+    py::object
+    local() const {
+        if (!has_context.load(std::memory_order_acquire))
+            return {};
+        PyObject* item = nullptr;
+        if (PyContextVar_Get(context.ptr(), Py_None, &item) < 0)
+            throw py::error_already_set();
+        auto value = py::reinterpret_steal<py::object>(item);
+        if (value.is_none())
+            return {};
+        return value;
+    }
+};
 
 namespace {
 
@@ -32,15 +70,6 @@ now() noexcept {
         std::chrono::duration_cast<Nanoseconds>(Clock::now().time_since_epoch()).count()
     );
 }
-
-struct Config {
-    bool enabled, traces, metrics, events;
-    Level level;
-    double sample_rate;
-    bool include_content;
-    std::shared_ptr<Sink> sink;
-    std::size_t max_events, max_content_bytes;
-};
 
 constexpr std::size_t default_max_content_bytes = 65536;
 constexpr std::string_view levels[] = {"build", "stages", "operations"};
@@ -83,13 +112,6 @@ make_config(
     };
 }
 
-struct Controls {
-    py::object context;
-    std::atomic<bool> has_context = false;
-    mutable std::mutex global_mutex;
-    std::optional<Config> global;
-};
-
 const std::string controls_key = "syntwine.telemetry.controls";
 std::atomic<bool> has_default_or_context = false;
 
@@ -108,14 +130,8 @@ get_config(py::handle explicit_config) {
     const auto* ctl = controls();
     if (!ctl)
         return std::nullopt;
-    if (ctl->has_context.load(std::memory_order_acquire)) {
-        PyObject* object = nullptr;
-        if (PyContextVar_Get(ctl->context.ptr(), Py_None, &object) < 0)
-            throw py::error_already_set();
-        auto config = py::reinterpret_steal<py::object>(object);
-        if (!config.is_none())
-            return config.cast<Config>();
-    }
+    if (auto config = ctl->local())
+        return config.cast<Config>();
     const std::lock_guard guard(ctl->global_mutex);
     return ctl->global;
 }
@@ -143,16 +159,24 @@ random_generator() {
 }
 
 std::string
+pair_id(std::uint64_t high, std::uint64_t low) {
+    std::string id(32, '0');
+    write_hex(id.data(), high);
+    write_hex(id.data() + 16, low);
+    return id;
+}
+
+std::string
 make_trace_id(std::mt19937_64& generator) {
     const auto high = generator();
     const auto low = generator();
-    return hex_id(high) + hex_id(high || low ? low : 1);
+    return pair_id(high, high || low ? low : 1);
 }
 
 std::string
 make_build_id(std::mt19937_64& generator) {
     static std::atomic<std::uint64_t> counter = 0;
-    return hex_id(generator()) + hex_id(counter.fetch_add(1, std::memory_order_relaxed) + 1);
+    return pair_id(generator(), counter.fetch_add(1, std::memory_order_relaxed) + 1);
 }
 
 std::string
@@ -176,9 +200,7 @@ base64(std::string_view bytes) {
 }
 
 std::string
-metadata(std::string_view value) {
-    if (utf8_characters(value))
-        return std::string(value);
+escape_bytes(std::string_view value) {
     std::string result;
     for (unsigned char c : value) {
         if (c < 0x80) {
@@ -192,9 +214,49 @@ metadata(std::string_view value) {
     }
     return result;
 }
+
+// A sizing hint only: repeated graphs often have a stable span count, but
+// dynamic dependencies and budgets can still change every build.
+struct TraceHint {
+    std::uint64_t root = 0;
+    Level level = Level::build;
+    std::size_t extra_spans = 0;
+    std::size_t edges = 0;
+};
+
+thread_local TraceHint trace_hint;
 } // namespace
 
 struct Trace::State {
+    RecentLabels<std::string_view> recent;
+    std::span<char> unused;
+
+    std::string_view
+    label(std::string_view value) {
+        if (value.empty())
+            return {};
+        auto& hit = recent[value];
+        if (hit == value)
+            return hit;
+        if (!utf8_characters(value))
+            return copy_label(escape_bytes(value));
+        hit = copy_label(value);
+        return hit;
+    }
+
+    std::string_view
+    copy_label(std::string_view value) {
+        if (value.size() > unused.size()) {
+            const auto size = std::max<std::size_t>(512, value.size());
+            auto& page = build->labels.emplace_back(std::make_unique_for_overwrite<char[]>(size));
+            unused = {page.get(), size};
+        }
+        auto* start = unused.data();
+        std::memcpy(start, value.data(), value.size());
+        unused = unused.subspan(value.size());
+        return {start, value.size()};
+    }
+
     State(
         Config settings,
         std::mt19937_64& generator,
@@ -215,14 +277,20 @@ struct Trace::State {
         if (config.metrics)
             build->metrics.emplace();
         if (config.traces) {
-            Record root;
+            if (config.level != Level::build) {
+                const bool reuse =
+                    node_id && node_id == trace_hint.root && config.level == trace_hint.level;
+                build->spans.reserve(std::min(limit, reuse ? trace_hint.extra_spans : 15) + 1);
+                if (reuse)
+                    edge_hint = trace_hint.edges;
+            }
+            auto& root = build->spans.emplace_back();
             root.name = "generate";
             root.id = 1;
             root.start = build->start;
             root.node = node_id;
-            root.source_id = metadata(source_id);
-            root.operation = metadata(operation);
-            build->spans.push_back(std::move(root));
+            root.source_id = label(source_id);
+            root.operation = label(operation);
             active = 0;
         }
     }
@@ -240,23 +308,30 @@ struct Trace::State {
         return false;
     }
 
-    Record
-    make_record(
+    Record&
+    add_record(
+        std::vector<Record>& out,
         std::string_view name,
         std::uint64_t timestamp,
         std::uint64_t node_id,
         std::string_view source_id,
         std::string_view operation
-    ) const {
+    ) {
+        // Resolve labels before committing a slot. The vector can move the parent.
+        const auto title = label(name);
+        const auto source = label(source_id);
+        const auto op = operation != name ? label(operation) : std::string_view{};
+        auto& record = out.emplace_back();
         const auto* parent = active_span();
-        Record record;
-        record.name = metadata(name);
+        record.name = title;
         record.id = next_id;
         record.parent = parent ? parent->id : 0;
         record.node = node_id ? node_id : (parent ? parent->node : 0);
-        record.source_id = source_id.empty() && parent ? parent->source_id : metadata(source_id);
-        record.operation = operation.empty() ? record.name : metadata(operation);
+        record.source_id = source_id.empty() && parent ? parent->source_id : source;
+        record.operation = op;
         record.start = build->start + (timestamp - steady_start);
+        ++details;
+        ++next_id;
         return record;
     }
 
@@ -270,12 +345,8 @@ struct Trace::State {
         if (!config.events || !detail_available())
             return nullptr;
         try {
-            build->events.push_back(
-                make_record(name, now<Steady>(), node_id, source_id, operation)
-            );
-            ++details;
-            ++next_id;
-            return &build->events.back();
+            const auto time = finished ? steady_start + build->duration : now<Steady>();
+            return &add_record(build->events, name, time, node_id, source_id, operation);
         } catch (...) {
             ++build->dropped_events;
             return nullptr;
@@ -286,6 +357,7 @@ struct Trace::State {
     std::shared_ptr<Build> build;
     std::uint64_t steady_start;
     std::size_t limit, details = 0, active = static_cast<std::size_t>(-1);
+    std::size_t edge_hint = 16;
     std::uint64_t next_id = 2;
     bool finished = false;
 };
@@ -294,7 +366,8 @@ Trace::Trace(std::unique_ptr<State> state)
     : state_(std::move(state)) {}
 
 Trace::~Trace() {
-    finish("OperationError");
+    if (!state_->finished)
+        finish("OperationError");
 }
 
 const std::string&
@@ -328,6 +401,8 @@ Trace::dependency(std::uint64_t parent, std::uint64_t child, bool discovered) no
         return;
     if (state.detail_available()) {
         try {
+            if (state.build->dependencies.empty())
+                state.build->dependencies.reserve(std::min(state.limit, state.edge_hint));
             state.build->dependencies.push_back({parent, child, discovered});
             ++state.details;
         } catch (...) {
@@ -337,32 +412,38 @@ Trace::dependency(std::uint64_t parent, std::uint64_t child, bool discovered) no
     if (discovered) {
         if (auto* event = state.add_event("dependency.discover", parent, {}, {})) {
             event->dependency_node = child;
-            event->discovered_dependencies = 1;
+            event->set(Measure::discovered_dependencies, 1);
         }
     }
 }
 
-void
+TraceView
 Trace::finish(std::string_view error_code, std::optional<std::string_view> content) noexcept {
     auto& state = *state_;
     if (state.finished)
-        return;
+        return TraceView(state.build);
     state.finished = true;
     auto& build = *state.build;
     build.duration = now<Steady>() - state.steady_start;
     if (content)
         build.output_bytes = content->size();
     try {
-        build.error_code = metadata(error_code);
+        build.error_code = state.label(error_code);
         if (!build.spans.empty()) {
             auto& root = build.spans.front();
             root.duration = build.duration;
-            root.output = build.output_bytes;
+            root.set(Measure::output, build.output_bytes);
+            if (state.config.level != Level::build && error_code.empty() && !build.dropped_events)
+                trace_hint = {
+                    root.node,
+                    state.config.level,
+                    std::min<std::size_t>(build.spans.size() - 1, 255),
+                    std::min<std::size_t>(build.dependencies.size(), 256)
+                };
             root.error_code = build.error_code;
         }
         if (auto* record = state.add_event("build.finish", 0, {}, {})) {
-            record->start = build.start + build.duration;
-            record->output = build.output_bytes;
+            record->set(Measure::output, build.output_bytes);
             record->error_code = build.error_code;
         }
         if (state.config.include_content && content) {
@@ -376,11 +457,25 @@ Trace::finish(std::string_view error_code, std::optional<std::string_view> conte
     } catch (...) {
         // Instrumentation must not change the result of a build.
     }
+    return TraceView(state.build);
 }
 
-py::dict
-Trace::view() const {
-    return build_python(*state_->build);
+py::object
+TraceView::get() noexcept {
+    if (!build_)
+        return view_ ? view_ : py::none();
+    try {
+        // Allocating Python containers can run a finalizer that reads this trace again.
+        const auto build = build_;
+        auto result = build_python(*build);
+        if (!view_)
+            view_ = std::move(result);
+    } catch (...) {
+        // Diagnostic projection cannot replace the build result.
+        PyErr_Clear();
+    }
+    build_.reset();
+    return view_ ? view_ : py::none();
 }
 
 void
@@ -416,12 +511,10 @@ Span::begin(
         try {
             start_ = now<Steady>();
             auto& records = state.build->spans;
-            records.push_back(state.make_record(name, start_, node_id, source_id, operation));
+            state.add_record(records, name, start_, node_id, source_id, operation);
             record_ = records.size() - 1;
             previous_ = state.active;
             state.active = record_;
-            ++state.details;
-            ++state.next_id;
             exceptions_ = std::uncaught_exceptions();
         } catch (...) {
             ++state.build->dropped_events;
@@ -469,14 +562,14 @@ Span::fail(std::string_view code) noexcept {
     if (record_ == no_record)
         return;
     try {
-        trace_->state_->build->spans[record_].error_code = metadata(code);
+        trace_->state_->build->spans[record_].error_code = trace_->state_->label(code);
     } catch (...) {}
 }
 
 void
 Span::input_bytes(std::optional<std::size_t> value) noexcept {
     if (record_ != no_record)
-        trace_->state_->build->spans[record_].input = value;
+        trace_->state_->build->spans[record_].set(Measure::input, value);
 }
 
 void
@@ -484,19 +577,19 @@ Span::output_bytes(std::optional<std::size_t> value) noexcept {
     if (output_stage_)
         trace_->state_->build->output_bytes = value;
     if (record_ != no_record)
-        trace_->state_->build->spans[record_].output = value;
+        trace_->state_->build->spans[record_].set(Measure::output, value);
 }
 
 void
 Span::characters(std::optional<std::size_t> value) noexcept {
     if (record_ != no_record)
-        trace_->state_->build->spans[record_].characters = value;
+        trace_->state_->build->spans[record_].set(Measure::characters, value);
 }
 
 void
 Span::tokens(std::optional<std::size_t> value) noexcept {
     if (record_ != no_record)
-        trace_->state_->build->spans[record_].tokens = value;
+        trace_->state_->build->spans[record_].set(Measure::tokens, value);
 }
 
 void
@@ -511,7 +604,33 @@ Span::cache_hit(bool value) noexcept {
 void
 Span::discovered_dependencies(std::size_t value) noexcept {
     if (record_ != no_record)
-        trace_->state_->build->spans[record_].discovered_dependencies = value;
+        trace_->state_->build->spans[record_].set(Measure::discovered_dependencies, value);
+}
+
+py::handle
+config_type() {
+    return py::type::handle_of<Config>();
+}
+
+const Controls&
+controls(py::handle owner) {
+    auto* value = PyCapsule_GetPointer(owner.ptr(), nullptr);
+    if (!value)
+        throw py::error_already_set();
+    return *static_cast<const Controls*>(value);
+}
+
+bool
+disabled(const Controls& ctl, py::handle explicit_config, py::handle type) {
+    const auto inactive = [type](py::handle item) {
+        const auto* config = binding::exact<Config>(item.ptr(), type);
+        return config && config->disabled();
+    };
+    if (explicit_config && !explicit_config.is_none())
+        return inactive(explicit_config);
+    if (auto config = ctl.local())
+        return inactive(config);
+    return !ctl.recording.load(std::memory_order_acquire);
 }
 
 std::unique_ptr<Trace>
@@ -522,7 +641,7 @@ start(
     std::string_view operation
 ) {
     auto config = get_config(explicit_config);
-    if (!config || !config->enabled || config->sample_rate == 0)
+    if (!config || config->disabled())
         return {};
     try {
         auto& generator = random_generator();
@@ -561,9 +680,11 @@ bind(py::module_& module) {
         .def_property_readonly("dropped_events", &Sink::dropped_events)
         .def("flush", &Sink::flush, py::call_guard<py::gil_scoped_release>());
     const auto snapshot = [](const MemorySink& sink) {
-        py::list result;
-        for (const auto& build : sink.snapshot())
-            result.append(build_python(*build));
+        const auto batch = sink.snapshot();
+        py::list result(batch.size());
+        std::size_t index = 0;
+        for (const auto& build : batch)
+            result[index++] = build_python(*build);
         return result;
     };
     py::class_<MemorySink, Sink, std::shared_ptr<MemorySink>>(mod, "MemorySink")
@@ -643,6 +764,7 @@ bind(py::module_& module) {
             ctl->global = config.enabled ? std::optional(config) : std::nullopt;
             if (config.enabled)
                 has_default_or_context.store(true, std::memory_order_release);
+            ctl->recording.store(!config.disabled(), std::memory_order_release);
         },
         py::arg("config")
     );

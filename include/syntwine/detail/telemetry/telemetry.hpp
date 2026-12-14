@@ -8,10 +8,28 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace syntwine::telemetry {
 
 enum class Level : unsigned { build, stages, operations };
+
+struct Build;
+
+class TraceView {
+public:
+    TraceView() = default;
+    pybind11::object get() noexcept;
+
+private:
+    friend class Trace;
+
+    explicit TraceView(std::shared_ptr<const Build> build)
+        : build_(std::move(build)) {}
+
+    std::shared_ptr<const Build> build_;
+    pybind11::object view_;
+};
 
 class Trace {
 public:
@@ -31,11 +49,10 @@ public:
         std::string_view source_id = {},
         std::string_view operation = {}
     ) noexcept;
-    void finish(
+    TraceView finish(
         std::string_view error_code = {},
         std::optional<std::string_view> content = std::nullopt
     ) noexcept;
-    pybind11::dict view() const;
 
 private:
     friend class Span;
@@ -96,6 +113,11 @@ private:
     bool output_stage_ = false;
 };
 
+// Query the effective configuration without consuming a sampling decision.
+struct Controls;
+pybind11::handle config_type();
+const Controls& controls(pybind11::handle owner);
+bool disabled(const Controls&, pybind11::handle config, pybind11::handle type);
 std::unique_ptr<Trace> start(
     pybind11::handle config,
     std::uint64_t node_id = 0,

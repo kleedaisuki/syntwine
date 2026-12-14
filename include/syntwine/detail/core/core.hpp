@@ -1,5 +1,7 @@
 #pragma once
 
+#include "syntwine/detail/core/buffer.hpp"
+
 #include <pybind11/pybind11.h>
 
 #include <cstdint>
@@ -30,34 +32,16 @@ struct Usage;
 enum class Kind { any, literal, text, md, toml, json, xml, document, extension };
 std::string_view kind_name(Kind kind);
 
-template <class Tag>
-class Buffer {
-public:
-    explicit Buffer(std::string data)
-        : data_(std::make_shared<const std::string>(std::move(data))) {}
-
-    template <class Other>
-    explicit Buffer(const Buffer<Other>& buffer)
-        : data_(buffer.data_) {}
-
-    const std::string&
-    data() const noexcept {
-        return *data_;
-    }
-
-private:
-    template <class>
-    friend class Buffer;
-    friend class Session;
-    std::shared_ptr<const std::string> data_;
-};
-using Bytes = Buffer<struct BytesTag>;
-using Utf8 = Buffer<struct Utf8Tag>;
-
 struct FormatValue {
     virtual ~FormatValue() = default;
     virtual Kind kind() const noexcept = 0;
     virtual std::string serialize() const = 0;
+
+    virtual Bytes
+    serialize_bytes() const {
+        return Bytes(serialize());
+    }
+
     virtual py::object to_python() const = 0;
 };
 
@@ -106,6 +90,7 @@ struct BuildOptions {
 };
 
 struct Node;
+struct Program;
 using NodePtr = std::shared_ptr<const Node>;
 
 struct NodeMetadata {
@@ -128,6 +113,7 @@ struct Node {
     std::string source_id;
     std::string span;
     mutable const Node* next_free = nullptr;
+    mutable std::shared_ptr<const Program> program = {};
 };
 
 NodePtr make_node(
@@ -181,9 +167,22 @@ public:
         telemetry::Trace* trace
     );
     Value eval(const NodePtr& node);
+    void expect(std::size_t parts);
     Value resolve(py::handle input);
-    Usage validate_budget(std::string_view bytes, const Budget& budget, bool count_usage = false);
-    Usage validate_budget(const Bytes& bytes, const Budget& budget, bool count_usage = false);
+    Utf8 encode_text(py::handle input);
+    Usage validate_budget(
+        const Bytes& bytes,
+        const Budget& budget,
+        std::optional<std::string_view> output = {}
+    );
+    Bytes serialize_bytes(const Value& value) const;
+
+    bool
+    custom_tokenizer() const noexcept {
+        return !tokenizer_.is_none() && !PyUnicode_Check(tokenizer_.ptr());
+    }
+
+    py::object call_one(py::handle fn, py::handle argument, std::string_view operation = {});
     py::object call(
         py::handle fn,
         const py::tuple& args,
@@ -198,10 +197,7 @@ public:
         return trace_;
     }
 
-    const py::object&
-    context() const noexcept {
-        return context_;
-    }
+    const py::object& context();
 
     const std::vector<std::string>&
     sources() const noexcept {
@@ -217,6 +213,10 @@ private:
     enum class State { unseen, visiting, done, failed };
 
     struct Record {
+        explicit Record(std::uint64_t key)
+            : id(key) {}
+
+        std::uint64_t id;
         State state = State::unseen;
         Value value;
         std::exception_ptr failure;
@@ -225,38 +225,44 @@ private:
     struct Frame {
         NodePtr node;
         bool pure;
-        std::unique_ptr<std::unordered_set<std::uint64_t>> declared;
+        std::unique_ptr<std::vector<NodePtr>> declared;
         std::size_t discovered = 0;
     };
 
+    std::size_t slot(std::uint64_t id) const noexcept;
+    std::size_t page_limit() const noexcept;
+    Record& locate(std::uint64_t id);
+    void grow();
     Value evaluate(const NodePtr& node, Record& record);
     void trace_dependency(const NodePtr& dependency);
-    Usage validate(
-        std::string_view bytes,
-        const Budget& budget,
-        bool count_usage,
-        const std::shared_ptr<const std::string>& stable_bytes
-    );
+    template <class Invoke>
+    py::object call_python(std::string_view operation, Invoke invoke);
 
     BuildOptions options_;
     py::object context_, tokenizer_;
     telemetry::Trace* trace_;
     const Node* root_ = nullptr;
     std::vector<Frame> stack_;
-    std::unordered_map<std::uint64_t, Record> records_;
+    std::vector<Record> records_;
+    std::vector<std::vector<Record>> pages_;
+    std::vector<Record*> slots_;
+    std::size_t size_ = 0;
+    unsigned shift_ = 0;
+    unsigned hint_ = 0;
     std::vector<std::string> sources_;
     std::unordered_set<std::string> source_ids_;
-    std::shared_ptr<const std::string> last_token_bytes_;
+    std::optional<Bytes> last_token_bytes_;
     std::size_t last_token_count_ = 0;
 };
 
-using ParseFunction = std::function<Value(std::string_view)>;
+using ParseFunction = std::function<Value(const Bytes&)>;
 using FromPythonFunction = std::function<Value(py::handle)>;
 using Wrapper = std::function<py::object(NodePtr)>;
 
 void register_format(Kind kind, ParseFunction parse, FromPythonFunction from_python);
 void register_wrapper(Kind kind, Wrapper wrap);
-Value parse(Kind kind, std::string_view bytes);
+Value parse(Kind kind, const Bytes& bytes);
+std::string_view python_utf8(py::handle text);
 Value from_python(py::handle input, Kind kind = Kind::any);
 py::object to_python(const Value& value);
 std::string serialize(const Value& value);
@@ -264,6 +270,15 @@ std::optional<std::size_t> size_bytes(const Value& value);
 py::object wrap_source(NodePtr source);
 std::vector<NodePtr> dependencies(py::handle operand);
 py::object snapshot(py::handle operand);
+
+struct Arguments {
+    py::tuple positional;
+    py::dict keywords;
+
+    static Arguments
+    capture(const py::tuple& args, const py::dict& kwargs, std::vector<NodePtr>& dependencies);
+    Arguments resolve(Session& session) const;
+};
 
 struct Operation {
     py::object function;
@@ -274,13 +289,7 @@ struct Operation {
 };
 
 Operation resolve_operation(Kind input, py::handle callable_or_name, const Node* source = nullptr);
-Value invoke_operation(
-    Session& session,
-    const Operation& op,
-    const Value& value,
-    const py::tuple& args,
-    const py::dict& kwargs
-);
+Value invoke_operation(Session&, const Operation&, const Value&, const Arguments&);
 
 void bind_core(py::module_& module);
 void bind_source_aliases(py::module_& module);

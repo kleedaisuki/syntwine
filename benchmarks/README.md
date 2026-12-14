@@ -17,6 +17,215 @@ counting. The fan-out case creates dependencies during evaluation; the callback
 case isolates recurring C++ to Python transitions. Telemetry-on and -off use the
 same prepared graph and differ only in the native trace and bounded memory sink.
 
+## Three installed builds
+
+[The release-candidate comparison](measurements/2026-12-14-4perf.md)
+uses a local rebuild of v0.1.1, the intermediate 3perf build and the final
+4perf build for the standard suite, small documents and new-value authoring.
+[The preceding full study](measurements/2026-12-14.md) reruns all 49 original
+rows and adds 22 controls, comparing the original, 1perf and 3perf builds.
+The 30 originally below 50× stay a **fixed cohort**. The other 19 remain
+in the report even if they move across the threshold. For comparisons
+between releases, use the public wheels as the endpoints.
+
+Use CPython 3.15 and wheels for the same interpreter and platform. From this
+checkout, set `PYTHONPATH` for the controller's local benchmark modules.
+Each worker imports its selected package from a separate installation root.
+
+```sh
+export PYTHONPATH="$PWD/benchmarks"
+python -P benchmarks/continuation.py before.whl previous.whl after.whl --case small --rounds 7 --output .temp/small.json
+python -P benchmarks/continuation.py before.whl previous.whl after.whl --case standard --case small --cpus 1 --rounds 15 --output .temp/delta.json.gz
+python -P benchmarks/continuation.py before.whl previous.whl after.whl --cpus 1 --rounds 15 --output .temp/one.json.gz
+python -P benchmarks/continuation.py before.whl previous.whl after.whl --cpus 0-15 --rounds 15 --output .temp/all.json.gz
+```
+
+The first command is offline. The other two include the pinned public
+corpora below. Choose CPU IDs available on the host. On Linux the driver
+and workers inherit the same affinity; a single available CPU selects serial
+counting. Include `--case stream-str --case stream-bytes --case stream-file`
+to isolate the fresh-input experiment. Each case gets its own interpreter.
+
+- [Small deliveries](streams.py) include a direct method lookup, reading
+  bytes, reading usage, substituting string, integer and mixed fields,
+  generating 256 separate
+  declarations once each, and a complete construction-to-bytes loop.
+  The original `generate-small` case still uses a prebound method.
+- Each input stream contains two distinct warm-ups and eleven new timed
+  documents per corpus. No complete byte string repeats in that stream.
+  The translation partition shuffles unique messages and assigns each to a
+  single document. The chapter partition uses disjoint sets of book files.
+  The other two experiments permute paragraphs or pages; they reuse source
+  material. These regimes answer different questions.
+- The timer includes `generate(tokenizer="o200k_base")`, `.bytes` and
+  `.usage.tokens`. The string variant starts with a newly decoded Python
+  string, the byte variant uses `Literal(data).as_text()`, and the file
+  variant reads `Source(path).as_md()` during generation. The samples retain
+  their bytes; hashing and exact byte, scalar and token checks follow timing.
+  The process CPU clock includes worker threads and brackets the wall timer.
+- Each stream contributes its median of eleven to one round. The paired
+  speedup compares medians for identical seeded inputs within that round.
+  Raw samples contain the warm-up times, individual delivery times, process
+  CPU samples, output identities and wheel, binary and harness digests.
+  The suffix `.gz` selects compressed JSON.
+
+For the intermediate CPU counts in the scaling table, keep the same wheels
+and seeds and select the string stream. The first bilingual document is
+the first counted input in each fresh worker; its elapsed time is the first
+entry of `warmup_ns`. This captures a complete cold request separately from
+the eleven calls with a resident vocabulary and any available worker pool.
+
+```sh
+for n in 2 4 8; do
+    python -P benchmarks/continuation.py before.whl previous.whl after.whl --case stream-str --cpus "0-$((n - 1))" --rounds 15 --output ".temp/scaling-$n.json.gz"
+done
+```
+
+For CPU cost use [the burst replay](occupancy.py) on a saved comparison.
+The driver checks the wheels, benchmark sources and installed binaries
+against the saved hashes, reuses the recorded affinity and seeds, and
+verifies each document and count. The following example uses the full
+16-CPU measurement above. The same command works with the other affinities.
+
+```sh
+python -P benchmarks/occupancy.py before.whl after.whl --samples .temp/all.json.gz --output .temp/cpu-all.json.gz
+```
+
+In [Linux 6.12](https://github.com/torvalds/linux/blob/v6.12/kernel/sched/cputime.c#L289-L323)
+reading the process clock updates the caller immediately; an active helper
+on another CPU can be charged at a later scheduler event. A median of
+sub-millisecond CPU deltas can thus miss much of the helper work. The
+burst replay lets helpers park for 5 ms after warm-up, then records eleven
+deliveries as a group. A final 5 ms settling interval charges the helpers'
+tail to the CPU clock only. The reported CPU cost is total process CPU
+time over all bursts divided by the number of delivered documents. The
+response times and speedups still come from the original per-request timers.
+
+To check the stream identities independently, use an environment with the
+wheel and `tiktoken==0.14.0` installed. This check is outside the timers.
+With the same `PYTHONPATH` as above, run from the project root:
+
+```python
+import gzip
+import hashlib
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import compare
+import streams
+import tiktoken
+
+run = json.loads(gzip.decompress(Path(".temp/all.json.gz").read_bytes()))
+model = tiktoken.get_encoding("o200k_base")
+with TemporaryDirectory(dir=compare.SCRATCH) as directory:
+    work = Path(directory)
+    compare.prepare(work, ["rust-count", "kibana-value"])
+    for i in range(run["rounds"]):
+        for label, inputs in streams.corpus(work, run["seed"] + i):
+            checks = []
+            for raw in inputs:
+                text = raw.decode()
+                count = len(model.encode_ordinary(text))
+                checks.append([hashlib.sha256(raw).hexdigest(), len(raw), len(text), count])
+            for kind in ("str", "bytes", "file"):
+                assert checks == run["samples"][f"{label}-{kind}"][i]["output"]
+```
+
+### Authoring with new values
+
+[The authoring experiment](authoring.py) compares the original, intermediate
+3perf and newest wheels. Each round fills 128 eight-line release notes with
+distinct numbered headings and counts. All four modes deliver identical bytes.
+`full` includes creating each template. `reuse` declares the template once
+and binds fresh arguments for every line. `ready` builds the filled documents
+before timing, then generates each exactly once. `dependencies` makes every
+title a direct Text dependency. Each mode retains the bytes for validation.
+The per-document time is the batch time divided by 128.
+
+```sh
+python -P benchmarks/authoring.py before.whl intermediate.whl after.whl --cpus 1 --rounds 15 --output .temp/authoring.json.gz
+```
+
+### Short and long inputs
+
+[The length sweep](lengths.py) separates natural-text input size from
+vocabulary and worker startup. It is an additional scaling experiment,
+kept separate from the 49 original cases and 22 controls. Using the three
+wheel paths and controller environment from above:
+
+```sh
+python -P benchmarks/lengths.py before.whl previous.whl after.whl --cpus 1 --rounds 15 --output .temp/sizes-one.json.gz
+python -P benchmarks/lengths.py before.whl previous.whl after.whl --cpus 0-15 --rounds 15 --output .temp/sizes-all.json.gz
+```
+
+In each round, shuffle unique Chinese messages and shuffle Rust Book
+pages. Partition each resulting byte stream in random size order, rounding
+each end forward to a UTF-8 scalar boundary. All 84 inputs in the round
+are distinct. Each of six sizes per corpus has two warm-up documents and
+five timed deliveries. The input is a new Python string and the timer
+includes generation, reading bytes and reading the exact Token count.
+
+## Paired release builds
+
+[Measurements and raw data, 2026-12-13](measurements/2026-12-13.md) compare the
+same public API at `v0.1.1` and the optimized implementation. The comparison
+includes the original runner above and a separate set of end-to-end workloads.
+
+Use CPython 3.15 and two wheels for that interpreter and platform. Each argument
+can also be an installation directory containing `syntwine/`. The comparison
+stages wheels in separate directories, so it leaves the active environment intact.
+
+```sh
+python -P benchmarks/compare.py before.whl after.whl --case prefix --rounds 7 --output .temp/prefix.json
+python -P benchmarks/compare.py before.whl after.whl --public --cpu 1 --rounds 15 --output .temp/full.json
+```
+
+The first command delivers 4 MiB from a chain of 256 blocks. The second runs
+all local workloads plus pinned public corpora. Select an available logical CPU
+on Linux, or omit `--cpu` to use the OS scheduler. Repeat `--case` for a subset.
+Only the public fixtures require a download on first use; the runner verifies
+their SHA-256 digests and keeps them under `.temp/`.
+
+For a source comparison, build both revisions with the same toolchain. For example,
+from the optimized tree with the [build prerequisites](../README.md#develop):
+
+```sh
+mkdir -p .temp/baseline-src .temp/wheels/before .temp/wheels/after
+git archive v0.1.1 | tar -xf - -C .temp/baseline-src
+python -m build --wheel --outdir .temp/wheels/before .temp/baseline-src
+python -m build --wheel --outdir .temp/wheels/after .
+python -P benchmarks/compare.py .temp/wheels/before/*.whl .temp/wheels/after/*.whl --output .temp/local.json
+```
+
+Each round randomizes case order, then runs the two builds in randomized order
+in fresh processes. `standard` runs the original suite with two warm-ups and five
+samples per case; its `-read` and `-value` companions also consume the returned
+bytes, trace or Python tree. The other scenarios time one delivery, including
+`.bytes`, per process. The comparison checks the delivered content digest,
+usage and source names across both builds and every round. The JSON includes
+timings in nanoseconds, execution order, output identities, wheel and binary
+hashes, and Linux high-water RSS for the single-delivery scenarios.
+
+The speedup is the median of the **within-round** before/after ratios. This can
+differ from dividing the two displayed median times. The interquartile range
+describes observed variation across pairs. Each row answers a different workload
+question; timings of an already flat document, a reparsed source, a cold tokenizer
+and a long shared prefix measure different costs.
+
+### Relating the cases to a build
+
+- For a known collection of Parts, `Document().extend(parts)` exercises the flat
+  path. A growing document used as an operand of the next one exercises the
+  prefix path. Both keep the same public semantics. A callback that consumes
+  every intermediate document still needs those bytes at each observation.
+- To extract several sections or table views, build the queries from one
+  `Source` and assemble the results in one terminal call. A new terminal call
+  takes a new input snapshot, including file changes.
+- When the application reads a Python JSON tree or a trace dictionary, use
+  the corresponding `-value` or `-read` row. When it counts an ordinary manual,
+  use `rust-count` rather than the repeated multilingual stress fixture.
+
 ## Initial Linux reference (2026-11-21)
 
 Release CMake build with GCC 16.2, CPython 3.15.2, Linux x86-64 QEMU VM.
