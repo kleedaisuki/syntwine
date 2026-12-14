@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import os
 import sys
 import unittest
@@ -67,12 +68,28 @@ class SourceIOTests(WorkspaceTest):
             self.assertEqual(source.generate().bytes, content)
 
     @unittest.skipUnless(os.name == "posix", "POSIX byte paths")
-    def test_non_unicode_filename_round_trip(self) -> None:
-        path = self.workspace / os.fsdecode(b"name-\xff")
-        path.write_bytes(b"\0c\xff")
-        result = Source(path).generate()
-        self.assertEqual(result.bytes, b"\0c\xff")
-        self.assertEqual(result.sources, [str(path)])
+    def test_posix_filename_round_trip_follows_the_filesystem(self) -> None:
+        payload = b"\0c\xff"
+        for raw in (b"name-\xc3\xbf", b"name-\xff"):
+            path = self.workspace / os.fsdecode(raw)
+            source = Source(path)
+            try:
+                path.write_bytes(payload)
+            except OSError as error:
+                # APFS requires well-formed UTF-8 even for a POSIX byte path.
+                if error.errno != errno.EILSEQ or raw != b"name-\xff":
+                    raise
+                with self.assertRaises(SourceError) as failure:
+                    source.generate()
+                self.assertEqual(failure.exception.operation, "source.read")
+                self.assertEqual(
+                    failure.exception.location,
+                    str(path).encode("utf-8", "backslashreplace").decode(),
+                )
+                continue
+            result = source.generate()
+            self.assertEqual(result.bytes, payload)
+            self.assertEqual(result.sources, [str(path)])
 
     @unittest.skipUnless(
         sys.platform == "linux" and Path("/proc/self/fd").is_dir(), "procfs"
